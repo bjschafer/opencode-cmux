@@ -9,11 +9,20 @@ const CMUX = ((): string => {
   return "cmux"
 })()
 
+// Cache the cmux-detection result. Every wrapper in this file consults
+// isInCmux() before shelling out, so without caching we'd call existsSync
+// on every notification, log, and status update. cmux is a workspace-defining
+// wrapper that brackets the process lifetime — it does not start or stop
+// underneath us — so a one-shot probe is safe.
+let cachedIsInCmux: boolean | undefined
+
 export function isInCmux(): boolean {
-  return (
-    existsSync(process.env.CMUX_SOCKET_PATH ?? "/tmp/cmux.sock") ||
-    !!process.env.CMUX_WORKSPACE_ID
-  )
+  if (cachedIsInCmux === undefined) {
+    cachedIsInCmux =
+      existsSync(process.env.CMUX_SOCKET_PATH ?? "/tmp/cmux.sock") ||
+      !!process.env.CMUX_WORKSPACE_ID
+  }
+  return cachedIsInCmux
 }
 
 async function getPaneLabel($: Shell): Promise<string> {
