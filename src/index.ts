@@ -1,5 +1,4 @@
 import type { Plugin } from "@opencode-ai/plugin"
-import { execSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -166,7 +165,7 @@ const plugin: Plugin = async ({ client, $ }) => {
   // Returns null when no HTTP server is running (splits are skipped).
   // See: https://github.com/anomalyco/opencode/issues/9099
   let discoveredServerUrl: string | null | undefined
-  function resolveServerUrl(): string | null {
+  async function resolveServerUrl(): Promise<string | null> {
     if (discoveredServerUrl !== undefined) return discoveredServerUrl
 
     // 1. Env var (future-proof for when anomalyco/opencode#9099 lands)
@@ -183,11 +182,14 @@ const plugin: Plugin = async ({ client, $ }) => {
 
     // 2. Find the TCP port this process is listening on via lsof.
     //    Use -a to AND the -p and -iTCP filters (macOS lsof ORs by default).
+    //    Run via the async Bun shell so a slow/hanging lsof does not block
+    //    the OpenCode event loop (execSync froze all plugin processing for
+    //    up to the timeout if lsof stalled).
     try {
-      const out = execSync(
-        `lsof -nP -a -p ${process.pid} -iTCP -sTCP:LISTEN 2>/dev/null`,
-        { encoding: "utf-8", timeout: 3000 },
-      )
+      const result = await $`lsof -nP -a -p ${process.pid} -iTCP -sTCP:LISTEN`
+        .quiet()
+        .nothrow()
+      const out = result.stdout?.toString() ?? ""
       for (const line of out.split("\n")) {
         const match = line.match(LSOF_LISTEN_RE)
         if (match) {
@@ -301,7 +303,7 @@ const plugin: Plugin = async ({ client, $ }) => {
       if (e.type === "session.created") {
         const info = e.properties.info
         if (splitsEnabled && info?.parentID) {
-          const url = resolveServerUrl()
+          const url = await resolveServerUrl()
           if (url) {
             // Reserve the slot synchronously so that if session.deleted fires
             // before the queue drains, removeAndClose can cancel this op.
