@@ -793,7 +793,13 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
  */
 const plugin: Plugin = async ({ client, $ }) => createCmuxPlugin({ client, $ })
 
+// The shape opencode expects at the default export. @opencode-ai/plugin
+// does not export a public type for this (the loader inspects the module
+// structurally), so declare it locally and apply with `satisfies` to keep
+// the literal's inferred type intact while still catching shape drift.
+type PluginModule = { id: string; server: Plugin }
+
 export default {
   id: "opencode-cmux",
   server: plugin,
-}
+} satisfies PluginModule
