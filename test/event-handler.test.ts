@@ -116,6 +116,8 @@ function build(opts: {
   config?: Partial<PluginConfig>
   sessions?: Record<string, { title: string; parentID?: string }>
   resolverReturns?: string | null
+  /** When set, takes precedence over resolverReturns. Useful for delays. */
+  serverUrlResolver?: () => Promise<string | null>
   shellScripts?: Array<ResponseScript>
 }) {
   const { shell, recorded } = makeFakeShell(opts.shellScripts ?? [])
@@ -131,7 +133,8 @@ function build(opts: {
     client,
     $: shell,
     config,
-    serverUrlResolver: async () => opts.resolverReturns ?? null,
+    serverUrlResolver:
+      opts.serverUrlResolver ?? (async () => opts.resolverReturns ?? null),
   })
   return { hooks: hooks as Required<Hooks>, shell, recorded, client }
 }
@@ -521,6 +524,51 @@ test("session.deleted while split is PENDING cancels and does not orphan", async
     // No surface was created at all — also a valid outcome.
     expect(findCmd(recorded, "opencode attach")).toBeUndefined()
   }
+  delete process.env.CMUX_SURFACE_ID
+})
+
+test("session.deleted during URL resolution cancels split before new-split runs", async () => {
+  process.env.CMUX_SURFACE_ID = "surface:0"
+  // A controllable resolver: blocks on `gate` until we choose to resolve.
+  let releaseResolver!: (value: string | null) => void
+  const gate = new Promise<string | null>((resolve) => {
+    releaseResolver = resolve
+  })
+  const { hooks, recorded } = build({
+    config: { splits: true },
+    serverUrlResolver: () => gate,
+    // No shell scripts — new-split must not run.
+  })
+
+  // 1. session.created starts; reservation lands synchronously, then it
+  //    awaits the resolver.
+  const created = hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
+    } as any,
+  })
+  // Yield once so session.created reaches its `await resolveServerUrl()`.
+  await Promise.resolve()
+
+  // 2. session.deleted fires while URL resolution is still pending. The
+  //    fix guarantees the reservation is already in activeSplits, so this
+  //    cancels the queued split.
+  await hooks.event!({
+    event: {
+      type: "session.deleted",
+      properties: { info: { id: "sub-a" } } as any,
+    } as any,
+  })
+
+  // 3. Now release the resolver. The post-await guard must see the
+  //    reservation is gone and bail.
+  releaseResolver("http://localhost:4096")
+  await created
+
+  // No new-split. No attach. No orphan.
+  expect(findCmd(recorded, "new-split")).toBeUndefined()
+  expect(findCmd(recorded, "opencode attach")).toBeUndefined()
   delete process.env.CMUX_SURFACE_ID
 })
 

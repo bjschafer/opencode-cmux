@@ -455,73 +455,85 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
       if (e.type === "session.created") {
         const info = e.properties.info
         if (splitsEnabled && info?.parentID) {
+          // Reserve the slot BEFORE the first await. resolveServerUrl() may
+          // take dozens of milliseconds (lsof), during which session.deleted
+          // can fire — without a synchronous reservation, removeAndClose
+          // would find nothing to cancel and the eventual createSplit would
+          // orphan a terminal.
+          if (activeSplits.has(info.id)) return
+          activeSplits.set(info.id, PENDING_SPLIT)
+
           const url = await resolveServerUrl()
-          if (url) {
-            // Reserve the slot synchronously so that if session.deleted fires
-            // before the queue drains, removeAndClose can cancel this op.
-            if (activeSplits.has(info.id)) return
-            activeSplits.set(info.id, PENDING_SPLIT)
 
-            await enqueueSplitOp(async () => {
-              // Cancelled while queued — caller already cleared the entry.
-              if (activeSplits.get(info.id) !== PENDING_SPLIT) return
-
-              let direction: SplitDirection
-              let fromSurface: string | undefined
-              const n = agentCount
-
-              if (n === 0) {
-                direction = "right"
-                fromSurface = originalSurfaceId
-              } else if (n === 1) {
-                direction = "down"
-                fromSurface = rowFrontier[0]
-              } else if (n === 2) {
-                direction = "down"
-                fromSurface = originalSurfaceId
-              } else {
-                const rowIdx = (n - 3) % 3
-                direction = "right"
-                fromSurface = rowFrontier[rowIdx]
-              }
-
-              const surfaceId = await createSplit($, direction, fromSurface)
-              if (!surfaceId) {
-                // Drop the reservation so we don't leak a PENDING entry.
-                if (activeSplits.get(info.id) === PENDING_SPLIT) {
-                  activeSplits.delete(info.id)
-                  if (activeSplits.size === 0) resetGridState()
-                }
-                return
-              }
-
-              // Re-check: cancellation could have raced the createSplit call.
-              if (activeSplits.get(info.id) !== PENDING_SPLIT) {
-                // We created a surface for a session that is already gone.
-                // Close it to avoid an orphaned terminal.
-                closeSurface($, surfaceId).catch(() => {})
-                return
-              }
-
-              if (n < 3) {
-                rowFrontier[n] = surfaceId
-              } else {
-                const rowIdx = (n - 3) % 3
-                rowFrontier[rowIdx] = surfaceId
-              }
-
-              activeSplits.set(info.id, surfaceId)
-              agentCount++
-
-              const attachCmd = `opencode attach ${url} --session ${info.id}`
-              await sendToSurface($, surfaceId, attachCmd)
-              await sendKeyToSurface($, surfaceId, "enter")
-
-              if (originalSurfaceId) {
-                await focusSurface($, originalSurfaceId)
-              }
-            })
+          // Cancelled during URL resolution (session.deleted fired and
+          // cleared our entry), or no URL — drop the reservation and bail.
+          if (!url || activeSplits.get(info.id) !== PENDING_SPLIT) {
+            if (activeSplits.get(info.id) === PENDING_SPLIT) {
+              activeSplits.delete(info.id)
+              if (activeSplits.size === 0) resetGridState()
+            }
+            return
           }
+
+          await enqueueSplitOp(async () => {
+            // Cancelled while queued — caller already cleared the entry.
+            if (activeSplits.get(info.id) !== PENDING_SPLIT) return
+
+            let direction: SplitDirection
+            let fromSurface: string | undefined
+            const n = agentCount
+
+            if (n === 0) {
+              direction = "right"
+              fromSurface = originalSurfaceId
+            } else if (n === 1) {
+              direction = "down"
+              fromSurface = rowFrontier[0]
+            } else if (n === 2) {
+              direction = "down"
+              fromSurface = originalSurfaceId
+            } else {
+              const rowIdx = (n - 3) % 3
+              direction = "right"
+              fromSurface = rowFrontier[rowIdx]
+            }
+
+            const surfaceId = await createSplit($, direction, fromSurface)
+            if (!surfaceId) {
+              // Drop the reservation so we don't leak a PENDING entry.
+              if (activeSplits.get(info.id) === PENDING_SPLIT) {
+                activeSplits.delete(info.id)
+                if (activeSplits.size === 0) resetGridState()
+              }
+              return
+            }
+
+            // Re-check: cancellation could have raced the createSplit call.
+            if (activeSplits.get(info.id) !== PENDING_SPLIT) {
+              // We created a surface for a session that is already gone.
+              // Close it to avoid an orphaned terminal.
+              closeSurface($, surfaceId).catch(() => {})
+              return
+            }
+
+            if (n < 3) {
+              rowFrontier[n] = surfaceId
+            } else {
+              const rowIdx = (n - 3) % 3
+              rowFrontier[rowIdx] = surfaceId
+            }
+
+            activeSplits.set(info.id, surfaceId)
+            agentCount++
+
+            const attachCmd = `opencode attach ${url} --session ${info.id}`
+            await sendToSurface($, surfaceId, attachCmd)
+            await sendKeyToSurface($, surfaceId, "enter")
+
+            if (originalSurfaceId) {
+              await focusSurface($, originalSurfaceId)
+            }
+          })
         }
         return
       }
