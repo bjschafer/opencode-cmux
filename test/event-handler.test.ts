@@ -7,8 +7,17 @@ delete process.env.TMUX_PANE
 delete process.env.CMUX_BUNDLED_CLI_PATH
 delete process.env.CMUX_SOCKET_PATH
 
-import { test, expect } from "bun:test"
+import { test, expect, afterEach } from "bun:test"
 import type { Hooks } from "@opencode-ai/plugin"
+
+// Reset env vars that individual tests mutate so a failing assertion can't
+// leak state into subsequent tests in this file (Bun runs tests serially
+// within a file but stops cleanup at the first throw if it lives in the
+// test body). CMUX_SURFACE_ID is captured by createCmuxPlugin at build time
+// so each new build() reads a clean value.
+afterEach(() => {
+  delete process.env.CMUX_SURFACE_ID
+})
 
 const indexMod = await import("../src/index")
 const { createCmuxPlugin } = indexMod
@@ -485,7 +494,6 @@ test("first split (n=0) goes right from the original surface", async () => {
   expect(cmd?.command).toContain("--surface surface:0")
   // attach command was sent to the new surface
   expect(findCmd(recorded, "opencode attach http://localhost:4096 --session sub-a")).toBeDefined()
-  delete process.env.CMUX_SURFACE_ID
 })
 
 test("session.deleted while split is PENDING cancels and does not orphan", async () => {
@@ -529,7 +537,6 @@ test("session.deleted while split is PENDING cancels and does not orphan", async
     // No surface was created at all — also a valid outcome.
     expect(findCmd(recorded, "opencode attach")).toBeUndefined()
   }
-  delete process.env.CMUX_SURFACE_ID
 })
 
 test("session.deleted during URL resolution cancels split before new-split runs", async () => {
@@ -574,7 +581,6 @@ test("session.deleted during URL resolution cancels split before new-split runs"
   // No new-split. No attach. No orphan.
   expect(findCmd(recorded, "new-split")).toBeUndefined()
   expect(findCmd(recorded, "opencode attach")).toBeUndefined()
-  delete process.env.CMUX_SURFACE_ID
 })
 
 test("removeAndClose clears rowFrontier so later splits do not target a dead surface", async () => {
@@ -620,5 +626,4 @@ test("removeAndClose clears rowFrontier so later splits do not target a dead sur
     r.command.includes("new-split") && r.command.includes("--surface surface:0"),
   )
   expect(subB).toBeDefined()
-  delete process.env.CMUX_SURFACE_ID
 })
