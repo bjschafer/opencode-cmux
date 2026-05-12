@@ -167,11 +167,11 @@ const plugin: Plugin = async ({ client, $ }) => {
     question: true,
     error: true,
   }
+  // Respect XDG_CONFIG_HOME, fall back to ~/.config per the XDG Base
+  // Directory Specification (https://specifications.freedesktop.org/basedir-spec/).
+  const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+  const configPath = join(configDir, "opencode", "opencode-cmux.json")
   try {
-    // Respect XDG_CONFIG_HOME, fall back to ~/.config per the XDG Base
-    // Directory Specification (https://specifications.freedesktop.org/basedir-spec/).
-    const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
-    const configPath = join(configDir, "opencode", "opencode-cmux.json")
     const raw = readFileSync(configPath, "utf-8")
     const config = JSON.parse(raw)
     if (config.splits === true) {
@@ -204,8 +204,17 @@ const plugin: Plugin = async ({ client, $ }) => {
         )
       }
     }
-  } catch {
-    // File missing, unreadable, or invalid JSON — use defaults
+  } catch (err) {
+    // A missing file is the expected case for users with no config and must
+    // stay silent. Anything else (permissions, malformed JSON, etc.) gets a
+    // warning so users do not waste time wondering why a setting was ignored.
+    const code = (err as NodeJS.ErrnoException | undefined)?.code
+    if (code !== "ENOENT") {
+      const message = err instanceof Error ? err.message : String(err)
+      console.warn(
+        `[opencode-cmux] failed to load config at ${configPath}: ${message}`,
+      )
+    }
   }
 
   // Discover the actual server URL for `opencode attach`.
