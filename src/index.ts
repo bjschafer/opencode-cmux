@@ -395,4 +395,7 @@ const plugin: Plugin = async ({ client, $ }) => {
   }
 }
 
-export default plugin
+export default {
+  id: "opencode-cmux",
+  server: plugin,
+}
