@@ -90,8 +90,13 @@ export function permissionSubtitle(props: unknown): string {
 }
 
 function truncateSubtitle(text: string): string {
-  if (text.length <= PERMISSION_SUBTITLE_MAX) return text
-  return text.slice(0, PERMISSION_SUBTITLE_MAX - 1) + "…"
+  // Use Array.from to split by Unicode code point so a surrogate pair (emoji,
+  // astral characters) cannot be cleaved in half at the boundary, which would
+  // produce a malformed string. PERMISSION_SUBTITLE_MAX is interpreted as a
+  // code-point budget; for ASCII it matches the previous .length semantics.
+  const chars = Array.from(text)
+  if (chars.length <= PERMISSION_SUBTITLE_MAX) return text
+  return chars.slice(0, PERMISSION_SUBTITLE_MAX - 1).join("") + "…"
 }
 
 function firstStringValue(obj: Record<string, unknown>): string | undefined {

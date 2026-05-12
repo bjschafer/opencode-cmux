@@ -103,3 +103,26 @@ test("ignores non-string entries in patterns array", () => {
     }),
   ).toBe("ok command")
 })
+
+// Regression: slicing by .length (UTF-16 code units) used to split surrogate
+// pairs, producing a malformed lone surrogate at the boundary. Truncation
+// must now happen by code point.
+test("truncates without splitting astral-plane characters", () => {
+  // Emojis like 🚀 are surrogate pairs (length 2 in UTF-16, 1 code point).
+  // Pack the budget with emojis so the boundary lands on one.
+  const cmd = "🚀".repeat(PERMISSION_SUBTITLE_MAX + 5)
+  const out = permissionSubtitle({ permission: "bash", patterns: [cmd] })
+
+  // Ellipsis is the last character.
+  expect(out.endsWith("…")).toBe(true)
+
+  // No lone surrogates: every emoji in the output should be intact.
+  // Array.from splits by code point; if any half-surrogate remained we'd
+  // see an undefined or a single-code-unit entry that isn't a full emoji.
+  const codePoints = Array.from(out)
+  expect(codePoints.length).toBe(PERMISSION_SUBTITLE_MAX)
+  // Everything before the trailing ellipsis is a rocket emoji.
+  for (let i = 0; i < codePoints.length - 1; i++) {
+    expect(codePoints[i]).toBe("🚀")
+  }
+})
