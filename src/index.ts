@@ -210,8 +210,10 @@ const plugin: Plugin = async ({ client, $ }) => {
   const activeSplits = new Map<string, string>()
 
   // Rightmost surface in each of the 3 rows (top-right, bottom-right, bottom-left)
-  // Used as split targets when adding new columns
-  const rowFrontier: (string | undefined)[] = [undefined, undefined, undefined]
+  // Used as split targets when adding new columns. Typed as a fixed 3-tuple so
+  // the grid layout invariant is enforced at the type level.
+  const rowFrontier: [string | undefined, string | undefined, string | undefined] =
+    [undefined, undefined, undefined]
   let agentCount = 0
 
   // Serialize split operations so cmux's grid stays consistent under bursts of
@@ -245,6 +247,13 @@ const plugin: Plugin = async ({ client, $ }) => {
     // sentinel since cmux does not know about it.
     if (surfaceId !== PENDING_SPLIT) {
       closeSurface($, surfaceId).catch(() => {})
+      // Clear the closed surface from the row frontier so subsequent splits
+      // past the initial 3x3 grid (n >= 3) do not target a dead surface,
+      // which would cause cmux new-split to fail and silently abort split
+      // creation for every later subagent.
+      for (let i = 0; i < rowFrontier.length; i++) {
+        if (rowFrontier[i] === surfaceId) rowFrontier[i] = undefined
+      }
     }
     if (activeSplits.size === 0) {
       resetGridState()
