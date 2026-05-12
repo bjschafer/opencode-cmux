@@ -381,6 +381,7 @@ test("session.error with a sessionID only clears that session's pending state", 
       properties: { id: "q-sub", sessionID: "sub", questions: [] } as any,
     } as any,
   })
+  const beforeError = recorded.length
   // Subagent errors.
   await hooks.event!({
     event: {
@@ -388,6 +389,10 @@ test("session.error with a sessionID only clears that session's pending state", 
       properties: { sessionID: "sub" } as any,
     } as any,
   })
+  // The parent still has a pending permission, so the visible status must
+  // not be cleared — otherwise the user loses the "waiting" indicator.
+  expect(countCmd(recorded.slice(beforeError), "clear-status opencode")).toBe(0)
+
   const before = recorded.length
   // Parent should still be in 'waiting' state — a new busy event must NOT
   // flip the status to 'working'.

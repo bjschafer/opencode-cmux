@@ -662,7 +662,14 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
           level: "error",
           source: "opencode",
         })
-        await clearStatus($, "opencode")
+        // Only clear the visible status if no other session is still waiting
+        // on input. Otherwise we'd hide a parent's "waiting" indicator when
+        // a subagent errors, leaving the user confused about what the UI
+        // means. The scoped pending-cleanup above guarantees entries that
+        // belong to this session are already gone.
+        if (!isWaitingForInput()) {
+          await clearStatus($, "opencode")
+        }
 
         if (sessionID) removeAndClose(sessionID)
         return
