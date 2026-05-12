@@ -1,0 +1,571 @@
+// IMPORTANT: cmux.ts caches isInCmux() on first call. Set the env before
+// any import that pulls in cmux.ts so wrapper calls execute (and we can
+// observe them on the fake shell). Also pin a known TMUX_PANE so the pane
+// label is deterministic in tests.
+process.env.CMUX_WORKSPACE_ID = "test-workspace"
+delete process.env.TMUX_PANE
+delete process.env.CMUX_BUNDLED_CLI_PATH
+delete process.env.CMUX_SOCKET_PATH
+
+import { test, expect } from "bun:test"
+import type { Hooks } from "@opencode-ai/plugin"
+
+const indexMod = await import("../src/index")
+const { createCmuxPlugin } = indexMod
+type PluginConfig = ReturnType<typeof indexMod.loadConfig>
+
+// ---------------------------------------------------------------------------
+// makeFakeShell (mirror of test/cmux.test.ts so each test file is standalone)
+// ---------------------------------------------------------------------------
+
+type Recorded = { command: string }
+type ResponseScript = { stdout?: string; exitCode?: number }
+
+function makeFakeShell(scripts: Array<ResponseScript> = []) {
+  const recorded: Recorded[] = []
+  let scriptIdx = 0
+
+  function flatten(expr: unknown): string {
+    if (typeof expr === "string") return expr
+    if (typeof expr === "number" || typeof expr === "boolean") return String(expr)
+    if (Array.isArray(expr)) return expr.map(flatten).join(" ")
+    if (expr && typeof expr === "object") {
+      const raw = (expr as { raw?: unknown }).raw
+      if (typeof raw === "string") return raw
+      const toS = (expr as { toString?: () => string }).toString
+      if (typeof toS === "function") return toS.call(expr)
+    }
+    return String(expr)
+  }
+
+  function buildCommand(strings: TemplateStringsArray, exprs: unknown[]): string {
+    let out = strings[0] ?? ""
+    for (let i = 0; i < exprs.length; i++) {
+      out += flatten(exprs[i]) + (strings[i + 1] ?? "")
+    }
+    return out.replace(/\s+/g, " ").trim()
+  }
+
+  function makePromise(): any {
+    const script = scripts[scriptIdx++] ?? {}
+    const stdoutStr = script.stdout ?? ""
+    const exitCode = script.exitCode ?? 0
+    const output = {
+      stdout: Buffer.from(stdoutStr),
+      stderr: Buffer.alloc(0),
+      exitCode,
+      text: () => stdoutStr,
+      json: () => JSON.parse(stdoutStr),
+      arrayBuffer: () => Buffer.from(stdoutStr).buffer,
+      bytes: () => new Uint8Array(Buffer.from(stdoutStr)),
+      blob: () => new Blob([stdoutStr]),
+    }
+    const p: any = Promise.resolve(output)
+    p.quiet = () => p
+    p.nothrow = () => p
+    p.text = async () => stdoutStr
+    p.json = async () => JSON.parse(stdoutStr)
+    p.cwd = () => p
+    p.env = () => p
+    p.throws = () => p
+    return p
+  }
+
+  const shell: any = (strings: TemplateStringsArray, ...exprs: unknown[]) => {
+    recorded.push({ command: buildCommand(strings, exprs) })
+    return makePromise()
+  }
+  shell.braces = (p: string) => [p]
+  shell.escape = (s: string) => s
+  shell.env = () => shell
+  shell.cwd = () => shell
+  shell.nothrow = () => shell
+  shell.throws = () => shell
+
+  return { shell, recorded }
+}
+
+// ---------------------------------------------------------------------------
+// makeFakeClient — a minimal client.session.get that returns canned sessions
+// ---------------------------------------------------------------------------
+
+function makeFakeClient(
+  sessions: Record<string, { title: string; parentID?: string }>,
+) {
+  return {
+    session: {
+      get: async ({ path }: { path: { id: string } }) => {
+        const s = sessions[path.id]
+        if (!s) return { data: null }
+        return { data: { id: path.id, title: s.title, parentID: s.parentID } }
+      },
+    },
+  } as any
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const DEFAULT_CONFIG: PluginConfig = {
+  splits: false,
+  notifications: { done: true, permission: true, question: true, error: true },
+}
+
+function build(opts: {
+  config?: Partial<PluginConfig>
+  sessions?: Record<string, { title: string; parentID?: string }>
+  resolverReturns?: string | null
+  shellScripts?: Array<ResponseScript>
+}) {
+  const { shell, recorded } = makeFakeShell(opts.shellScripts ?? [])
+  const config: PluginConfig = {
+    splits: opts.config?.splits ?? DEFAULT_CONFIG.splits,
+    notifications: {
+      ...DEFAULT_CONFIG.notifications,
+      ...(opts.config?.notifications ?? {}),
+    },
+  }
+  const client = makeFakeClient(opts.sessions ?? {})
+  const hooks = createCmuxPlugin({
+    client,
+    $: shell,
+    config,
+    serverUrlResolver: async () => opts.resolverReturns ?? null,
+  })
+  return { hooks: hooks as Required<Hooks>, shell, recorded, client }
+}
+
+function findCmd(recorded: Recorded[], needle: string): Recorded | undefined {
+  return recorded.find((r) => r.command.includes(needle))
+}
+
+function countCmd(recorded: Recorded[], needle: string): number {
+  return recorded.filter((r) => r.command.includes(needle)).length
+}
+
+// ===========================================================================
+// session.status
+// ===========================================================================
+
+test("session.status busy sets the 'working' status", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "busy" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "set-status opencode working")).toBeDefined()
+})
+
+test("session.status busy is suppressed while a permission is pending", async () => {
+  const { hooks, recorded } = build({})
+  // First seed a pending permission.
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "busy" } },
+    } as any,
+  })
+  // No new set-status working entries (the pending state holds "waiting").
+  expect(countCmd(recorded.slice(before), "set-status opencode working")).toBe(0)
+})
+
+test("session.status idle on a primary session notifies, logs, and clears", async () => {
+  const { hooks, recorded } = build({
+    sessions: { s1: { title: "My Primary" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "notification.create")?.command).toContain("Done: My Primary")
+  expect(findCmd(recorded, "cmux log")?.command).toContain("Done: My Primary")
+  expect(findCmd(recorded, "clear-status opencode")).toBeDefined()
+})
+
+test("session.status idle on a subagent only logs (no done notification)", async () => {
+  const { hooks, recorded } = build({
+    sessions: { s2: { title: "Subagent", parentID: "s1" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s2", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "notification.create")).toBeUndefined()
+  expect(findCmd(recorded, "cmux log")?.command).toContain("Subagent finished: Subagent")
+})
+
+test("notifications.done=false suppresses the desktop notification", async () => {
+  const { hooks, recorded } = build({
+    config: { notifications: { ...DEFAULT_CONFIG.notifications, done: false } },
+    sessions: { s1: { title: "Quiet" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "notification.create")).toBeUndefined()
+  // The log still happens.
+  expect(findCmd(recorded, "cmux log")?.command).toContain("Done: Quiet")
+})
+
+// ===========================================================================
+// permission.updated / permission.replied
+// ===========================================================================
+
+test("permission.updated tracks the pending request and notifies", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: {
+        id: "p1",
+        sessionID: "s1",
+        title: "Edit foo.ts",
+      } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "set-status opencode waiting")).toBeDefined()
+  expect(findCmd(recorded, "notification.create")?.command).toContain("Needs your permission")
+  expect(findCmd(recorded, "notification.create")?.command).toContain("Edit foo.ts")
+})
+
+test("duplicate permission.updated does not re-notify", async () => {
+  const { hooks, recorded } = build({})
+  const evt = {
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  }
+  await hooks.event!(evt)
+  await hooks.event!(evt)
+  expect(countCmd(recorded, "notification.create")).toBe(1)
+})
+
+test("permission.replied clears the pending entry and resumes 'working'", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "permission.replied",
+      properties: { id: "p1", sessionID: "s1" } as any,
+    } as any,
+  })
+  expect(
+    recorded.slice(before).some((r) => r.command.includes("set-status opencode working")),
+  ).toBe(true)
+})
+
+// ===========================================================================
+// permission.ask hook + event dedupe
+// ===========================================================================
+
+test("permission.ask hook + permission.updated event together produce one notification", async () => {
+  const { hooks, recorded } = build({})
+  await hooks["permission.ask"]!({
+    id: "p1",
+    sessionID: "s1",
+    title: "Edit foo.ts",
+  } as any, { status: "ask" } as any)
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  })
+  expect(countCmd(recorded, "notification.create")).toBe(1)
+})
+
+test("event-first then hook also produces a single notification", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  })
+  await hooks["permission.ask"]!({
+    id: "p1",
+    sessionID: "s1",
+    title: "Edit foo.ts",
+  } as any, { status: "ask" } as any)
+  expect(countCmd(recorded, "notification.create")).toBe(1)
+})
+
+// ===========================================================================
+// question.* (speculative events)
+// ===========================================================================
+
+test("question.asked tracks pending and notifies with the header", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "question.asked",
+      properties: {
+        id: "q1",
+        sessionID: "s1",
+        questions: [{ header: "Pick a model" }],
+      } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "set-status opencode question")).toBeDefined()
+  expect(findCmd(recorded, "notification.create")?.command).toContain("Pick a model")
+})
+
+test("question.rejected clears the pending entry", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "question.asked",
+      properties: { id: "q1", sessionID: "s1", questions: [] } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "question.rejected",
+      properties: { id: "q1", sessionID: "s1" } as any,
+    } as any,
+  })
+  // Now an idle event on the same session should notify done.
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  // We don't have a session fixture, so title falls back to sessionID.
+  expect(findCmd(recorded, "Done: s1")).toBeDefined()
+})
+
+// ===========================================================================
+// session.error scoping (Commit 6 regression lock)
+// ===========================================================================
+
+test("session.error with a sessionID only clears that session's pending state", async () => {
+  const { hooks, recorded } = build({})
+  // Parent has a pending permission, subagent has a pending question.
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p-parent", sessionID: "parent", title: "Parent perm" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "question.asked",
+      properties: { id: "q-sub", sessionID: "sub", questions: [] } as any,
+    } as any,
+  })
+  // Subagent errors.
+  await hooks.event!({
+    event: {
+      type: "session.error",
+      properties: { sessionID: "sub" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  // Parent should still be in 'waiting' state — a new busy event must NOT
+  // flip the status to 'working'.
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "parent", status: { type: "busy" } },
+    } as any,
+  })
+  expect(
+    countCmd(recorded.slice(before), "set-status opencode working"),
+  ).toBe(0)
+})
+
+test("session.error without a sessionID clears everything (historical behavior)", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "x" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.error",
+      properties: {} as any,
+    } as any,
+  })
+  const before = recorded.length
+  // Pending was cleared globally, so a busy event now flips to working.
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "busy" } },
+    } as any,
+  })
+  expect(
+    countCmd(recorded.slice(before), "set-status opencode working"),
+  ).toBe(1)
+})
+
+// ===========================================================================
+// Splits: gated by config + resolver
+// ===========================================================================
+
+test("splits do nothing when config.splits is false", async () => {
+  const { hooks, recorded } = build({
+    config: { splits: false },
+    resolverReturns: "http://localhost:1234",
+    shellScripts: [{ stdout: "OK surface:5 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "new-split")).toBeUndefined()
+})
+
+test("splits do nothing when serverUrlResolver returns null", async () => {
+  const { hooks, recorded } = build({
+    config: { splits: true },
+    resolverReturns: null,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "new-split")).toBeUndefined()
+})
+
+test("first split (n=0) goes right from the original surface", async () => {
+  process.env.CMUX_SURFACE_ID = "surface:0"
+  const { hooks, recorded } = build({
+    config: { splits: true },
+    resolverReturns: "http://localhost:4096",
+    shellScripts: [{ stdout: "OK surface:1 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
+    } as any,
+  })
+  const cmd = findCmd(recorded, "new-split")
+  expect(cmd?.command).toContain("new-split right")
+  expect(cmd?.command).toContain("--surface surface:0")
+  // attach command was sent to the new surface
+  expect(findCmd(recorded, "opencode attach http://localhost:4096 --session sub-a")).toBeDefined()
+  delete process.env.CMUX_SURFACE_ID
+})
+
+test("session.deleted while split is PENDING cancels and does not orphan", async () => {
+  process.env.CMUX_SURFACE_ID = "surface:0"
+  // Scripted output is consumed only if new-split actually runs.
+  const { hooks, recorded } = build({
+    config: { splits: true },
+    resolverReturns: "http://localhost:4096",
+    shellScripts: [{ stdout: "OK surface:99 workspace:1" }],
+  })
+  // Kick off the create, but immediately call session.deleted *synchronously*
+  // before awaiting the queued op. session.created reserves PENDING
+  // synchronously and only awaits the queue inside. So we issue both events
+  // back-to-back without awaiting the first.
+  const p = hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
+    } as any,
+  })
+  // session.deleted runs synchronously up to the removeAndClose call —
+  // because PENDING is set synchronously by the time `event` yields, the
+  // delete will land before the queued op proceeds. We schedule the delete
+  // on a microtask that runs after the synchronous reserve but before the
+  // queued op resumes.
+  await Promise.resolve()
+  await hooks.event!({
+    event: {
+      type: "session.deleted",
+      properties: { info: { id: "sub-a" } } as any,
+    } as any,
+  })
+  await p
+  // Critical: even if new-split did run (race), the surface must be closed,
+  // not orphaned. Either we see no new-split, or we see new-split followed
+  // by close-surface for surface:99.
+  const createdSurface = findCmd(recorded, "new-split")
+  if (createdSurface) {
+    expect(findCmd(recorded, "close-surface --surface surface:99")).toBeDefined()
+  } else {
+    // No surface was created at all — also a valid outcome.
+    expect(findCmd(recorded, "opencode attach")).toBeUndefined()
+  }
+  delete process.env.CMUX_SURFACE_ID
+})
+
+test("removeAndClose clears rowFrontier so later splits do not target a dead surface", async () => {
+  process.env.CMUX_SURFACE_ID = "surface:0"
+  const { hooks, recorded } = build({
+    config: { splits: true },
+    resolverReturns: "http://localhost:4096",
+    sessions: {
+      "sub-a": { title: "A", parentID: "parent" },
+      "sub-b": { title: "B", parentID: "parent" },
+    },
+    shellScripts: [
+      // first new-split (sub-a) returns surface:1
+      { stdout: "OK surface:1 workspace:1" },
+      // second new-split (sub-b) — must not target surface:1 (already closed)
+      { stdout: "OK surface:2 workspace:1" },
+    ],
+  })
+  // Create sub-a → surface:1 lands in rowFrontier[0].
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
+    } as any,
+  })
+  // Close sub-a via subagent idle (the established subagent-finish path).
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub-a", status: { type: "idle" } },
+    } as any,
+  })
+  // Create sub-b → without the fix this would target surface:1 (dead).
+  // With the fix, agentCount is back to 0 (activeSplits is empty after
+  // removeAndClose hit zero) so it targets the original surface again.
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub-b", parentID: "parent" } } as any,
+    } as any,
+  })
+  const subB = recorded.find((r) =>
+    r.command.includes("new-split") && r.command.includes("--surface surface:0"),
+  )
+  expect(subB).toBeDefined()
+  delete process.env.CMUX_SURFACE_ID
+})
