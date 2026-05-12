@@ -105,9 +105,26 @@ function firstStringValue(obj: Record<string, unknown>): string | undefined {
   return undefined
 }
 
+// Sentinel sessionID stored when a pending request's sessionID cannot be
+// determined from the runtime payload. session.error uses this value to
+// fall back to the historical "clear everything for an unknown session"
+// behavior so we never strand a pending entry that we can't otherwise scope.
+const UNKNOWN_SESSION_ID = "__unknown__"
+
+function getSessionID(source: unknown): string {
+  if (source && typeof source === "object") {
+    const sid = (source as Record<string, unknown>).sessionID
+    if (typeof sid === "string" && sid.trim() !== "") return sid.trim()
+  }
+  return UNKNOWN_SESSION_ID
+}
+
 const plugin: Plugin = async ({ client, $ }) => {
-  const pendingPermissions = new Set<string>()
-  const pendingQuestions = new Set<string>()
+  // requestID -> sessionID owning the request. Tracking the owner lets
+  // session.error scope its cleanup so a subagent error does not nuke the
+  // parent session's outstanding permission/question state.
+  const pendingPermissions = new Map<string, string>()
+  const pendingQuestions = new Map<string, string>()
 
   const originalSurfaceId = process.env.CMUX_SURFACE_ID
 
@@ -436,10 +453,31 @@ const plugin: Plugin = async ({ client, $ }) => {
       }
 
       if (e.type === "session.error") {
-        pendingPermissions.clear()
-        pendingQuestions.clear()
-
         const sessionID = e.properties.sessionID
+
+        if (sessionID) {
+          // Scoped cleanup: only drop pending entries that belong to the
+          // erroring session, plus anything we couldn't scope (UNKNOWN_*)
+          // which preserves the prior global-clear behavior for those edge
+          // payloads. This stops a subagent error from flipping the parent
+          // session's pending status away.
+          for (const [id, owner] of pendingPermissions) {
+            if (owner === sessionID || owner === UNKNOWN_SESSION_ID) {
+              pendingPermissions.delete(id)
+            }
+          }
+          for (const [id, owner] of pendingQuestions) {
+            if (owner === sessionID || owner === UNKNOWN_SESSION_ID) {
+              pendingQuestions.delete(id)
+            }
+          }
+        } else {
+          // No sessionID on the error event — fall back to the historical
+          // global clear, since we cannot tell which session is erroring.
+          pendingPermissions.clear()
+          pendingQuestions.clear()
+        }
+
         const title = sessionID
           ? (await fetchSession(sessionID))?.title ?? sessionID
           : "unknown session"
@@ -458,7 +496,7 @@ const plugin: Plugin = async ({ client, $ }) => {
       if (e.type === "permission.asked" || e.type === "permission.updated") {
         const id = getPermissionRequestID(e.properties)
         if (id && !pendingPermissions.has(id)) {
-          pendingPermissions.add(id)
+          pendingPermissions.set(id, getSessionID(e.properties))
           const subtitle = permissionSubtitle(e.properties)
           await setStatus($, "opencode", "waiting", {
             icon: "lock",
@@ -492,7 +530,7 @@ const plugin: Plugin = async ({ client, $ }) => {
       if (e.type === "question.asked") {
         const id = getQuestionRequestID(e.properties)
         if (id) {
-          pendingQuestions.add(id)
+          pendingQuestions.set(id, getSessionID(e.properties))
         }
 
         const header = e.properties.questions?.[0]?.header ?? "Question"
@@ -525,7 +563,9 @@ const plugin: Plugin = async ({ client, $ }) => {
     async "permission.ask"(input) {
       const id = getPermissionRequestID(input as any)
       if (id) {
-        pendingPermissions.add(id)
+        // SDK Permission type guarantees sessionID, but getSessionID falls
+        // back to UNKNOWN_SESSION_ID for malformed runtime payloads.
+        pendingPermissions.set(id, getSessionID(input))
       }
 
       const subtitle = permissionSubtitle(input)
