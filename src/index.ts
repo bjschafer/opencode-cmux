@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode-ai/plugin"
+import type { Event, Permission } from "@opencode-ai/sdk"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -104,6 +105,31 @@ function firstStringValue(obj: Record<string, unknown>): string | undefined {
   }
   return undefined
 }
+
+// Event router type.
+//
+// The SDK's `Event` union covers all production events. We also accept a few
+// shapes that are not (yet) in the SDK union — historically the plugin has
+// handled "permission.asked" (pre-SDK-typed name for what is now
+// "permission.updated") and "question.*" events that may come from out-of-band
+// code paths. Keep these as a small local extension so the event router can
+// narrow off the discriminant without dropping back to `any`.
+type SpeculativeEvent =
+  | { type: "permission.asked"; properties: Permission }
+  | {
+      type: "question.asked"
+      properties: {
+        sessionID?: string
+        id?: string
+        requestID?: string
+        questions?: Array<{ header?: string }>
+      }
+    }
+  | {
+      type: "question.replied" | "question.rejected"
+      properties: { sessionID?: string; id?: string; requestID?: string }
+    }
+type RoutedEvent = Event | SpeculativeEvent
 
 // Sentinel sessionID stored when a pending request's sessionID cannot be
 // determined from the runtime payload. session.error uses this value to
@@ -333,7 +359,7 @@ const plugin: Plugin = async ({ client, $ }) => {
 
   return {
     async event({ event }) {
-      const e = event as any
+      const e = event as RoutedEvent
 
       if (e.type === "session.created") {
         const info = e.properties.info
