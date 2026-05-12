@@ -1,0 +1,86 @@
+import { test, expect, beforeEach, afterEach } from "bun:test"
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { loadConfig } from "../src/index"
+
+let tmpDir: string
+let configPath: string
+let originalWarn: typeof console.warn
+let warnings: string[]
+
+beforeEach(() => {
+  tmpDir = mkdtempSync(join(tmpdir(), "opencode-cmux-config-"))
+  configPath = join(tmpDir, "opencode-cmux.json")
+  warnings = []
+  originalWarn = console.warn
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "))
+  }
+})
+
+afterEach(() => {
+  console.warn = originalWarn
+  rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test("missing file returns defaults without warning (ENOENT is the expected case)", () => {
+  const cfg = loadConfig(join(tmpDir, "does-not-exist.json"))
+  expect(cfg.splits).toBe(false)
+  expect(cfg.notifications.done).toBe(true)
+  expect(warnings).toHaveLength(0)
+})
+
+test("malformed JSON warns and returns defaults", () => {
+  writeFileSync(configPath, "{ this is not json", "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.splits).toBe(false)
+  expect(warnings.some((w) => w.includes("failed to load config"))).toBe(true)
+})
+
+test("splits=true is honoured", () => {
+  writeFileSync(configPath, JSON.stringify({ splits: true }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.splits).toBe(true)
+  expect(warnings).toHaveLength(0)
+})
+
+test("splits=false is honoured (explicit opt-out)", () => {
+  writeFileSync(configPath, JSON.stringify({ splits: false }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.splits).toBe(false)
+  expect(warnings).toHaveLength(0)
+})
+
+test("non-boolean splits is rejected with a warning", () => {
+  writeFileSync(configPath, JSON.stringify({ splits: "yes" }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.splits).toBe(false)
+  expect(warnings.some((w) => w.includes("config.splits ignored"))).toBe(true)
+  expect(warnings.some((w) => w.includes("expected boolean, got string"))).toBe(true)
+})
+
+test("non-boolean notifications.permission is rejected with a warning", () => {
+  writeFileSync(
+    configPath,
+    JSON.stringify({ notifications: { permission: 1 } }),
+    "utf-8",
+  )
+  const cfg = loadConfig(configPath)
+  // Default preserved.
+  expect(cfg.notifications.permission).toBe(true)
+  expect(
+    warnings.some((w) => w.includes("config.notifications.permission ignored")),
+  ).toBe(true)
+})
+
+test("non-object notifications is rejected with a warning", () => {
+  writeFileSync(configPath, JSON.stringify({ notifications: [] }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.notifications.done).toBe(true)
+  expect(
+    warnings.some(
+      (w) => w.includes("config.notifications ignored") && w.includes("array"),
+    ),
+  ).toBe(true)
+})

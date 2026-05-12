@@ -235,7 +235,18 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
   }
   const config = parsed as Record<string, unknown>
 
-  if (config.splits === true) result.splits = true
+  if (config.splits !== undefined) {
+    if (config.splits === true || config.splits === false) {
+      result.splits = config.splits
+    } else {
+      // Match the per-key warnings used for config.notifications so a user
+      // who types "splits": "yes" or "splits": 1 sees why their setting was
+      // ignored. The default (false) is preserved.
+      console.warn(
+        `[opencode-cmux] config.splits ignored: expected boolean, got ${typeof config.splits}`,
+      )
+    }
+  }
 
   if (config.notifications !== undefined) {
     if (
