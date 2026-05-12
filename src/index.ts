@@ -201,6 +201,12 @@ const plugin: Plugin = async ({ client, $ }) => {
     return null
   }
 
+  // activeSplits values are either a real surface id (e.g. "surface:5") or the
+  // sentinel PENDING_SPLIT, which marks a session whose split is queued but
+  // not yet created. The sentinel lets `session.deleted` cancel a queued split
+  // before it allocates a surface, which would otherwise orphan a terminal
+  // (the session id never reappears so cleanup would never run).
+  const PENDING_SPLIT = "__pending__"
   const activeSplits = new Map<string, string>()
 
   // Rightmost surface in each of the 3 rows (top-right, bottom-right, bottom-left)
@@ -208,6 +214,10 @@ const plugin: Plugin = async ({ client, $ }) => {
   const rowFrontier: (string | undefined)[] = [undefined, undefined, undefined]
   let agentCount = 0
 
+  // Serialize split operations so cmux's grid stays consistent under bursts of
+  // `session.created` events. `then(fn, fn)` makes the queue resilient: if a
+  // previous op rejected, the next op still runs (the rejection value is
+  // passed as the resolved value to `fn`, which ignores its argument).
   let splitQueue = Promise.resolve<unknown>(undefined)
   function enqueueSplitOp<T>(fn: () => Promise<T>): Promise<T> {
     const result = splitQueue.then(fn, fn)
@@ -229,7 +239,13 @@ const plugin: Plugin = async ({ client, $ }) => {
     const surfaceId = activeSplits.get(sessionId)
     if (!surfaceId) return
     activeSplits.delete(sessionId)
-    closeSurface($, surfaceId).catch(() => {})
+    // If the split was still queued (no real surface yet), just dropping the
+    // entry is enough — the queued op will see the missing PENDING marker and
+    // bail before calling createSplit. Avoid issuing closeSurface for the
+    // sentinel since cmux does not know about it.
+    if (surfaceId !== PENDING_SPLIT) {
+      closeSurface($, surfaceId).catch(() => {})
+    }
     if (activeSplits.size === 0) {
       resetGridState()
     }
@@ -278,8 +294,14 @@ const plugin: Plugin = async ({ client, $ }) => {
         if (splitsEnabled && info?.parentID) {
           const url = resolveServerUrl()
           if (url) {
+            // Reserve the slot synchronously so that if session.deleted fires
+            // before the queue drains, removeAndClose can cancel this op.
+            if (activeSplits.has(info.id)) return
+            activeSplits.set(info.id, PENDING_SPLIT)
+
             await enqueueSplitOp(async () => {
-              if (activeSplits.has(info.id)) return
+              // Cancelled while queued — caller already cleared the entry.
+              if (activeSplits.get(info.id) !== PENDING_SPLIT) return
 
               let direction: SplitDirection
               let fromSurface: string | undefined
@@ -301,7 +323,22 @@ const plugin: Plugin = async ({ client, $ }) => {
               }
 
               const surfaceId = await createSplit($, direction, fromSurface)
-              if (!surfaceId) return
+              if (!surfaceId) {
+                // Drop the reservation so we don't leak a PENDING entry.
+                if (activeSplits.get(info.id) === PENDING_SPLIT) {
+                  activeSplits.delete(info.id)
+                  if (activeSplits.size === 0) resetGridState()
+                }
+                return
+              }
+
+              // Re-check: cancellation could have raced the createSplit call.
+              if (activeSplits.get(info.id) !== PENDING_SPLIT) {
+                // We created a surface for a session that is already gone.
+                // Close it to avoid an orphaned terminal.
+                closeSurface($, surfaceId).catch(() => {})
+                return
+              }
 
               if (n < 3) {
                 rowFrontier[n] = surfaceId
