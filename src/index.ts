@@ -593,6 +593,16 @@ const plugin: Plugin = async ({ client, $ }) => {
 
     async "permission.ask"(input) {
       const id = getPermissionRequestID(input as any)
+
+      // Dedupe against an already-pending request. The "permission.updated"
+      // event path and this hook can both fire for the same Permission;
+      // without this guard, whichever ran second emitted a duplicate
+      // notification, log, and status update. The event path has the
+      // mirror guard at the top of its branch. When no id is available
+      // (malformed payload) we fall through so the user still gets a
+      // notification — better noisy than silently dropped.
+      if (id && pendingPermissions.has(id)) return
+
       if (id) {
         // SDK Permission type guarantees sessionID, but getSessionID falls
         // back to UNKNOWN_SESSION_ID for malformed runtime payloads.
