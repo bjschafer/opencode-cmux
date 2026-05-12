@@ -18,6 +18,88 @@ import {
 
 export const LSOF_LISTEN_RE = /:(\d+)\s+\(LISTEN\)/
 
+// Max length for a permission notification subtitle. Notification UIs
+// (macOS, Linux libnotify) truncate aggressively past ~150 chars, so we
+// trim earlier and add an ellipsis to keep the prefix readable.
+export const PERMISSION_SUBTITLE_MAX = 120
+
+/**
+ * Build a human-readable subtitle for a permission notification.
+ *
+ * The shape of `permission.asked` / `permission.updated` event properties
+ * has shifted across opencode versions:
+ *   - older tools set `title` to something descriptive
+ *   - the modern shell tool calls `ctx.ask({ permission: "bash", patterns, always, metadata: {} })`
+ *     and never sets `title`, so the previous `title ?? permission ?? "command"`
+ *     fallback surfaced the bare string "bash" in notifications.
+ *
+ * Preference order:
+ *   1. `title` if it's a non-empty string
+ *   2. first entry of `patterns` (the actual command for shell, e.g. "ls -la")
+ *   3. `permission` annotated with a hint from `metadata` when present
+ *      (e.g. external_directory has the target path in metadata)
+ *   4. bare `permission`
+ *   5. "command" as a last resort
+ */
+export function permissionSubtitle(props: unknown): string {
+  const p = (props ?? {}) as Record<string, unknown>
+
+  const title = p.title
+  if (typeof title === "string" && title.trim() !== "") {
+    return truncateSubtitle(title.trim())
+  }
+
+  const patterns = p.patterns
+  if (Array.isArray(patterns)) {
+    for (const item of patterns) {
+      if (typeof item === "string" && item.trim() !== "") {
+        return truncateSubtitle(item.trim())
+      }
+    }
+  }
+  // The SDK type uses singular `pattern`, which may be a string or string[].
+  // Support both so we don't drop information across version skews.
+  const pattern = p.pattern
+  if (typeof pattern === "string" && pattern.trim() !== "") {
+    return truncateSubtitle(pattern.trim())
+  }
+  if (Array.isArray(pattern)) {
+    for (const item of pattern) {
+      if (typeof item === "string" && item.trim() !== "") {
+        return truncateSubtitle(item.trim())
+      }
+    }
+  }
+
+  const permission = typeof p.permission === "string" ? p.permission : undefined
+
+  const metadata = p.metadata
+  if (permission && metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+    const hint = firstStringValue(metadata as Record<string, unknown>)
+    if (hint) return truncateSubtitle(`${permission}: ${hint}`)
+  }
+
+  if (permission && permission.trim() !== "") return truncateSubtitle(permission)
+  return "command"
+}
+
+function truncateSubtitle(text: string): string {
+  if (text.length <= PERMISSION_SUBTITLE_MAX) return text
+  return text.slice(0, PERMISSION_SUBTITLE_MAX - 1) + "…"
+}
+
+function firstStringValue(obj: Record<string, unknown>): string | undefined {
+  for (const v of Object.values(obj)) {
+    if (typeof v === "string" && v.trim() !== "") return v.trim()
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        if (typeof item === "string" && item.trim() !== "") return item.trim()
+      }
+    }
+  }
+  return undefined
+}
+
 const plugin: Plugin = async ({ client, $ }) => {
   const pendingPermissions = new Set<string>()
   const pendingQuestions = new Set<string>()
@@ -311,14 +393,14 @@ const plugin: Plugin = async ({ client, $ }) => {
         const id = getPermissionRequestID(e.properties)
         if (id && !pendingPermissions.has(id)) {
           pendingPermissions.add(id)
-          const title = e.properties.title ?? e.properties.permission ?? "command"
+          const subtitle = permissionSubtitle(e.properties)
           await setStatus($, "opencode", "waiting", {
             icon: "lock",
             color: "#ef4444",
           })
           if (notifyOn.permission)
-            await notify($, { title: "Needs your permission", subtitle: title })
-          await log($, `Permission requested: ${title}`, {
+            await notify($, { title: "Needs your permission", subtitle })
+          await log($, `Permission requested: ${subtitle}`, {
             level: "info",
             source: "opencode",
           })
@@ -380,14 +462,14 @@ const plugin: Plugin = async ({ client, $ }) => {
         pendingPermissions.add(id)
       }
 
-      const title = (input as any).title ?? (input as any).permission ?? "command"
+      const subtitle = permissionSubtitle(input)
       await setStatus($, "opencode", "waiting", {
         icon: "lock",
         color: "#ef4444",
       })
       if (notifyOn.permission)
-        await notify($, { title: "Needs your permission", subtitle: title })
-      await log($, `Permission requested: ${title}`, {
+        await notify($, { title: "Needs your permission", subtitle })
+      await log($, `Permission requested: ${subtitle}`, {
         level: "info",
         source: "opencode",
       })
