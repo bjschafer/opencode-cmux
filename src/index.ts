@@ -1,4 +1,4 @@
-import type { Plugin } from "@opencode-ai/plugin"
+import type { Hooks, Plugin, PluginInput } from "@opencode-ai/plugin"
 import type { Event, Permission } from "@opencode-ai/sdk"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -150,64 +150,50 @@ function getSessionID(source: unknown): string {
   return UNKNOWN_SESSION_ID
 }
 
-const plugin: Plugin = async ({ client, $ }) => {
-  // requestID -> sessionID owning the request. Tracking the owner lets
-  // session.error scope its cleanup so a subagent error does not nuke the
-  // parent session's outstanding permission/question state.
-  const pendingPermissions = new Map<string, string>()
-  const pendingQuestions = new Map<string, string>()
-
-  const originalSurfaceId = process.env.CMUX_SURFACE_ID
-
-  // Read plugin config (once at init)
-  let splitsEnabled = false
-  const notifyOn: { done: boolean; permission: boolean; question: boolean; error: boolean } = {
-    done: true,
-    permission: true,
-    question: true,
-    error: true,
+export type PluginConfig = {
+  splits: boolean
+  notifications: {
+    done: boolean
+    permission: boolean
+    question: boolean
+    error: boolean
   }
+}
+
+const DEFAULT_CONFIG: PluginConfig = {
+  splits: false,
+  notifications: { done: true, permission: true, question: true, error: true },
+}
+
+function defaultConfigPath(): string {
   // Respect XDG_CONFIG_HOME, fall back to ~/.config per the XDG Base
   // Directory Specification (https://specifications.freedesktop.org/basedir-spec/).
   const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
-  const configPath = join(configDir, "opencode", "opencode-cmux.json")
+  return join(configDir, "opencode", "opencode-cmux.json")
+}
+
+/**
+ * Load and validate the plugin config from disk.
+ *
+ * - Returns DEFAULT_CONFIG when the file is missing (ENOENT, expected case).
+ * - Warns to stderr and returns DEFAULT_CONFIG on any other failure
+ *   (permissions, malformed JSON, etc.) so the user is not left wondering
+ *   why a setting was ignored.
+ * - Invalid field types are logged and the corresponding default kept.
+ *
+ * Exported so the plugin factory can call it directly and tests can supply
+ * a fixture path.
+ */
+export function loadConfig(configPath: string = defaultConfigPath()): PluginConfig {
+  const result: PluginConfig = {
+    splits: DEFAULT_CONFIG.splits,
+    notifications: { ...DEFAULT_CONFIG.notifications },
+  }
+
+  let raw: string
   try {
-    const raw = readFileSync(configPath, "utf-8")
-    const config = JSON.parse(raw)
-    if (config.splits === true) {
-      splitsEnabled = true
-    }
-    if (config.notifications !== undefined) {
-      if (
-        typeof config.notifications === "object" &&
-        config.notifications !== null &&
-        !Array.isArray(config.notifications)
-      ) {
-        const n = config.notifications as Record<string, unknown>
-        for (const key of ["done", "permission", "question", "error"] as const) {
-          const v = n[key]
-          if (v === undefined) continue
-          if (v === false) notifyOn[key] = false
-          else if (v === true) notifyOn[key] = true
-          else {
-            console.warn(
-              `[opencode-cmux] config.notifications.${key} ignored: expected boolean, got ${typeof v}`,
-            )
-          }
-        }
-      } else {
-        const got = Array.isArray(config.notifications)
-          ? "array"
-          : typeof config.notifications
-        console.warn(
-          `[opencode-cmux] config.notifications ignored: expected object, got ${got}`,
-        )
-      }
-    }
+    raw = readFileSync(configPath, "utf-8")
   } catch (err) {
-    // A missing file is the expected case for users with no config and must
-    // stay silent. Anything else (permissions, malformed JSON, etc.) gets a
-    // warning so users do not waste time wondering why a setting was ignored.
     const code = (err as NodeJS.ErrnoException | undefined)?.code
     if (code !== "ENOENT") {
       const message = err instanceof Error ? err.message : String(err)
@@ -215,8 +201,72 @@ const plugin: Plugin = async ({ client, $ }) => {
         `[opencode-cmux] failed to load config at ${configPath}: ${message}`,
       )
     }
+    return result
   }
 
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.warn(
+      `[opencode-cmux] failed to load config at ${configPath}: ${message}`,
+    )
+    return result
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return result
+  }
+  const config = parsed as Record<string, unknown>
+
+  if (config.splits === true) result.splits = true
+
+  if (config.notifications !== undefined) {
+    if (
+      typeof config.notifications === "object" &&
+      config.notifications !== null &&
+      !Array.isArray(config.notifications)
+    ) {
+      const n = config.notifications as Record<string, unknown>
+      for (const key of ["done", "permission", "question", "error"] as const) {
+        const v = n[key]
+        if (v === undefined) continue
+        if (v === false) result.notifications[key] = false
+        else if (v === true) result.notifications[key] = true
+        else {
+          console.warn(
+            `[opencode-cmux] config.notifications.${key} ignored: expected boolean, got ${typeof v}`,
+          )
+        }
+      }
+    } else {
+      const got = Array.isArray(config.notifications)
+        ? "array"
+        : typeof config.notifications
+      console.warn(
+        `[opencode-cmux] config.notifications ignored: expected object, got ${got}`,
+      )
+    }
+  }
+
+  return result
+}
+
+type ServerUrlResolver = () => Promise<string | null>
+
+/**
+ * Build the default server-url resolver that probes lsof for the listening
+ * port and caches the result. Exported so the factory can wire it by
+ * default and tests can replace it with a stub.
+ *
+ * - Positive results are cached forever (a process's port does not change).
+ * - Negative results expire after SERVER_URL_NEGATIVE_TTL_MS so a server
+ *   started after plugin init is eventually picked up.
+ */
+export function createDefaultServerUrlResolver(
+  $: PluginInput["$"],
+): ServerUrlResolver {
   // Discover the actual server URL for `opencode attach`.
   //
   // The TUI does not start an HTTP server unless --port is passed.
@@ -227,17 +277,11 @@ const plugin: Plugin = async ({ client, $ }) => {
   // We use lsof to find the TCP port this process is actually listening on.
   // Returns null when no HTTP server is running (splits are skipped).
   // See: https://github.com/anomalyco/opencode/issues/9099
-  //
-  // Cache shape: positive results are kept forever, negative results expire
-  // after SERVER_URL_NEGATIVE_TTL_MS so a server started after plugin init is
-  // eventually picked up.
-  let serverUrlCache: { value: string | null; probedAt: number } | undefined
-  async function resolveServerUrl(): Promise<string | null> {
-    if (serverUrlCache) {
-      if (serverUrlCache.value !== null) return serverUrlCache.value
-      if (Date.now() - serverUrlCache.probedAt < SERVER_URL_NEGATIVE_TTL_MS) {
-        return null
-      }
+  let cache: { value: string | null; probedAt: number } | undefined
+  return async () => {
+    if (cache) {
+      if (cache.value !== null) return cache.value
+      if (Date.now() - cache.probedAt < SERVER_URL_NEGATIVE_TTL_MS) return null
       // Negative cache expired — fall through and re-probe.
     }
 
@@ -249,7 +293,7 @@ const plugin: Plugin = async ({ client, $ }) => {
           parsed.hostname = "localhost"
         }
         const value = parsed.toString().replace(/\/$/, "")
-        serverUrlCache = { value, probedAt: Date.now() }
+        cache = { value, probedAt: Date.now() }
         return value
       } catch {}
     }
@@ -257,8 +301,7 @@ const plugin: Plugin = async ({ client, $ }) => {
     // 2. Find the TCP port this process is listening on via lsof.
     //    Use -a to AND the -p and -iTCP filters (macOS lsof ORs by default).
     //    Run via the async Bun shell so a slow/hanging lsof does not block
-    //    the OpenCode event loop (execSync froze all plugin processing for
-    //    up to the timeout if lsof stalled).
+    //    the OpenCode event loop.
     try {
       const result = await $`lsof -nP -a -p ${process.pid} -iTCP -sTCP:LISTEN`
         .quiet()
@@ -268,15 +311,49 @@ const plugin: Plugin = async ({ client, $ }) => {
         const match = line.match(LSOF_LISTEN_RE)
         if (match) {
           const value = `http://localhost:${match[1]}`
-          serverUrlCache = { value, probedAt: Date.now() }
+          cache = { value, probedAt: Date.now() }
           return value
         }
       }
     } catch {}
 
-    serverUrlCache = { value: null, probedAt: Date.now() }
+    cache = { value: null, probedAt: Date.now() }
     return null
   }
+}
+
+export type CreateCmuxPluginDeps = {
+  client: PluginInput["client"]
+  $: PluginInput["$"]
+  /** Override the parsed config. Defaults to loading from XDG path. */
+  config?: PluginConfig
+  /** Override server-url discovery. Defaults to an lsof-based probe. */
+  serverUrlResolver?: ServerUrlResolver
+}
+
+/**
+ * Build the cmux plugin Hooks object. Exported with Medium DI so tests can
+ * inject a fake shell, fake client, in-memory config, and a stub resolver
+ * without touching the filesystem or spawning lsof.
+ *
+ * The default `plugin` export wires real dependencies (filesystem config +
+ * lsof resolver) — production behavior is unchanged.
+ */
+export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
+  const { client, $ } = deps
+  const cfg = deps.config ?? loadConfig()
+  const splitsEnabled = cfg.splits
+  const notifyOn = cfg.notifications
+  const resolveServerUrl =
+    deps.serverUrlResolver ?? createDefaultServerUrlResolver($)
+
+  // requestID -> sessionID owning the request. Tracking the owner lets
+  // session.error scope its cleanup so a subagent error does not nuke the
+  // parent session's outstanding permission/question state.
+  const pendingPermissions = new Map<string, string>()
+  const pendingQuestions = new Map<string, string>()
+
+  const originalSurfaceId = process.env.CMUX_SURFACE_ID
 
   // activeSplits values are either a real surface id (e.g. "surface:5") or the
   // sentinel PENDING_SPLIT, which marks a session whose split is queued but
@@ -632,6 +709,13 @@ const plugin: Plugin = async ({ client, $ }) => {
     },
   }
 }
+
+/**
+ * The opencode plugin entry point. Wires real production dependencies
+ * (filesystem config + lsof-based server-url discovery) and delegates to
+ * createCmuxPlugin for the hook implementation.
+ */
+const plugin: Plugin = async ({ client, $ }) => createCmuxPlugin({ client, $ })
 
 export default {
   id: "opencode-cmux",
