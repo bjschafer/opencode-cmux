@@ -24,6 +24,21 @@ export const LSOF_LISTEN_RE = /:(\d+)\s+\(LISTEN\)/
 // after plugin init (e.g. lazy --port binding) is eventually discovered.
 const SERVER_URL_NEGATIVE_TTL_MS = 30_000
 
+// Max time to wait for the lsof probe before giving up and treating the
+// probe as "no server found". The previous execSync used a 3s timeout;
+// preserving it here keeps a stuck/hung lsof from blocking session.created
+// indefinitely. Result is cached as a negative entry on timeout so we don't
+// re-probe immediately under a burst of events.
+const SERVER_URL_PROBE_TIMEOUT_DEFAULT_MS = 3_000
+function serverUrlProbeTimeoutMs(): number {
+  // Allow tests to shrink the timeout so they don't wait full wall-clock
+  // seconds. Read at call time so a test can set the env after import.
+  const override = Number(process.env.CMUX_PLUGIN_PROBE_TIMEOUT_MS)
+  return Number.isFinite(override) && override > 0
+    ? override
+    : SERVER_URL_PROBE_TIMEOUT_DEFAULT_MS
+}
+
 // Max length for a permission notification subtitle. Notification UIs
 // (macOS, Linux libnotify) truncate aggressively past ~150 chars, so we
 // trim earlier and add an ellipsis to keep the prefix readable.
@@ -278,13 +293,11 @@ export function createDefaultServerUrlResolver(
   // Returns null when no HTTP server is running (splits are skipped).
   // See: https://github.com/anomalyco/opencode/issues/9099
   let cache: { value: string | null; probedAt: number } | undefined
-  return async () => {
-    if (cache) {
-      if (cache.value !== null) return cache.value
-      if (Date.now() - cache.probedAt < SERVER_URL_NEGATIVE_TTL_MS) return null
-      // Negative cache expired — fall through and re-probe.
-    }
+  // In-flight probe. Concurrent callers (e.g. a burst of session.created
+  // events) all await the same promise so we only spawn one lsof at a time.
+  let inflight: Promise<string | null> | undefined
 
+  async function probe(): Promise<string | null> {
     // 1. Env var (future-proof for when anomalyco/opencode#9099 lands)
     if (process.env.OPENCODE_SERVER_URL) {
       try {
@@ -292,33 +305,66 @@ export function createDefaultServerUrlResolver(
         if (parsed.hostname === "0.0.0.0" || parsed.hostname === "[::]") {
           parsed.hostname = "localhost"
         }
-        const value = parsed.toString().replace(/\/$/, "")
-        cache = { value, probedAt: Date.now() }
-        return value
+        return parsed.toString().replace(/\/$/, "")
       } catch {}
     }
 
     // 2. Find the TCP port this process is listening on via lsof.
     //    Use -a to AND the -p and -iTCP filters (macOS lsof ORs by default).
     //    Run via the async Bun shell so a slow/hanging lsof does not block
-    //    the OpenCode event loop.
-    try {
-      const result = await $`lsof -nP -a -p ${process.pid} -iTCP -sTCP:LISTEN`
-        .quiet()
-        .nothrow()
-      const out = result.stdout?.toString() ?? ""
-      for (const line of out.split("\n")) {
-        const match = line.match(LSOF_LISTEN_RE)
-        if (match) {
-          const value = `http://localhost:${match[1]}`
-          cache = { value, probedAt: Date.now() }
-          return value
+    //    the OpenCode event loop. Race against a timeout so a wedged lsof
+    //    (slow filesystem, exotic OS state) cannot stall session.created.
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<null>((resolve) => {
+      timeoutId = setTimeout(() => resolve(null), serverUrlProbeTimeoutMs())
+    })
+    const lsof = (async () => {
+      try {
+        const result = await $`lsof -nP -a -p ${process.pid} -iTCP -sTCP:LISTEN`
+          .quiet()
+          .nothrow()
+        const out = result.stdout?.toString() ?? ""
+        for (const line of out.split("\n")) {
+          const match = line.match(LSOF_LISTEN_RE)
+          if (match) return `http://localhost:${match[1]}`
         }
-      }
-    } catch {}
+      } catch {}
+      return null
+    })()
+    try {
+      return await Promise.race([lsof, timeout])
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
+    }
+  }
 
-    cache = { value: null, probedAt: Date.now() }
-    return null
+  return async () => {
+    if (cache) {
+      if (cache.value !== null) return cache.value
+      if (Date.now() - cache.probedAt < SERVER_URL_NEGATIVE_TTL_MS) return null
+      // Negative cache expired — fall through and re-probe.
+    }
+
+    // Collapse concurrent probes into a single in-flight call. Without this,
+    // a burst of session.created events would each spawn its own lsof before
+    // the first one populated the cache.
+    if (inflight) return inflight
+
+    inflight = probe().then(
+      (value) => {
+        cache = { value, probedAt: Date.now() }
+        inflight = undefined
+        return value
+      },
+      (err) => {
+        // Defensive — probe() already swallows its own errors, but make sure
+        // an unexpected rejection still clears inflight and caches a miss.
+        cache = { value: null, probedAt: Date.now() }
+        inflight = undefined
+        throw err
+      },
+    )
+    return inflight
   }
 }
 
