@@ -17,6 +17,12 @@ import {
 
 export const LSOF_LISTEN_RE = /:(\d+)\s+\(LISTEN\)/
 
+// How long to remember a failed server-url probe before re-probing.
+// Positive results (a real URL) are cached forever — the port a process
+// listens on does not change. Negative results expire so a server started
+// after plugin init (e.g. lazy --port binding) is eventually discovered.
+const SERVER_URL_NEGATIVE_TTL_MS = 30_000
+
 // Max length for a permission notification subtitle. Notification UIs
 // (macOS, Linux libnotify) truncate aggressively past ~150 chars, so we
 // trim earlier and add an ellipsis to keep the prefix readable.
@@ -164,9 +170,19 @@ const plugin: Plugin = async ({ client, $ }) => {
   // We use lsof to find the TCP port this process is actually listening on.
   // Returns null when no HTTP server is running (splits are skipped).
   // See: https://github.com/anomalyco/opencode/issues/9099
-  let discoveredServerUrl: string | null | undefined
+  //
+  // Cache shape: positive results are kept forever, negative results expire
+  // after SERVER_URL_NEGATIVE_TTL_MS so a server started after plugin init is
+  // eventually picked up.
+  let serverUrlCache: { value: string | null; probedAt: number } | undefined
   async function resolveServerUrl(): Promise<string | null> {
-    if (discoveredServerUrl !== undefined) return discoveredServerUrl
+    if (serverUrlCache) {
+      if (serverUrlCache.value !== null) return serverUrlCache.value
+      if (Date.now() - serverUrlCache.probedAt < SERVER_URL_NEGATIVE_TTL_MS) {
+        return null
+      }
+      // Negative cache expired — fall through and re-probe.
+    }
 
     // 1. Env var (future-proof for when anomalyco/opencode#9099 lands)
     if (process.env.OPENCODE_SERVER_URL) {
@@ -175,8 +191,9 @@ const plugin: Plugin = async ({ client, $ }) => {
         if (parsed.hostname === "0.0.0.0" || parsed.hostname === "[::]") {
           parsed.hostname = "localhost"
         }
-        discoveredServerUrl = parsed.toString().replace(/\/$/, "")
-        return discoveredServerUrl
+        const value = parsed.toString().replace(/\/$/, "")
+        serverUrlCache = { value, probedAt: Date.now() }
+        return value
       } catch {}
     }
 
@@ -193,13 +210,14 @@ const plugin: Plugin = async ({ client, $ }) => {
       for (const line of out.split("\n")) {
         const match = line.match(LSOF_LISTEN_RE)
         if (match) {
-          discoveredServerUrl = `http://localhost:${match[1]}`
-          return discoveredServerUrl
+          const value = `http://localhost:${match[1]}`
+          serverUrlCache = { value, probedAt: Date.now() }
+          return value
         }
       }
     } catch {}
 
-    discoveredServerUrl = null
+    serverUrlCache = { value: null, probedAt: Date.now() }
     return null
   }
 
