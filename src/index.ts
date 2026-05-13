@@ -149,6 +149,10 @@ type SpeculativeEvent =
       type: "question.replied" | "question.rejected"
       properties: { sessionID?: string; id?: string; requestID?: string }
     }
+  // Forward-compat: v2 of the SDK emits "global.disposed" on full opencode
+  // shutdown. The v1 Event union does not include it, so declare it here so
+  // we can react to it today and drop this branch once we bump to v2.
+  | { type: "global.disposed"; properties: Record<string, unknown> }
 type RoutedEvent = Event | SpeculativeEvent
 
 // Sentinel sessionID stored when a pending request's sessionID cannot be
@@ -508,6 +512,21 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   return {
     async event({ event }) {
       const e = event as RoutedEvent
+
+      // Shutdown cleanup: remove the cmux sidebar status pill so a lingering
+      // "working" / "waiting" / "question" entry does not survive past the
+      // opencode process. The plugin owns the "opencode" key (it is the only
+      // writer), so a blind clear is safe. We listen for both the v1
+      // server.instance.disposed and the v2 global.disposed events; whichever
+      // fires first wins and the second is a harmless no-op against an
+      // already-cleared key. Pending request maps are also dropped so a
+      // restart in the same surface starts clean.
+      if (e.type === "server.instance.disposed" || e.type === "global.disposed") {
+        pendingPermissions.clear()
+        pendingQuestions.clear()
+        await clearStatus($, "opencode")
+        return
+      }
 
       if (e.type === "session.created") {
         const info = e.properties.info

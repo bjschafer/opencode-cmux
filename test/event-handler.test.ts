@@ -444,6 +444,80 @@ test("session.error without a sessionID clears everything (historical behavior)"
 })
 
 // ===========================================================================
+// Shutdown cleanup (server.instance.disposed / global.disposed)
+// ===========================================================================
+
+test("server.instance.disposed clears the sidebar status", async () => {
+  const { hooks, recorded } = build({})
+  // Seed a 'waiting' status via a pending permission so the dispose has
+  // something to clean up.
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "server.instance.disposed",
+      properties: { directory: "/tmp/x" } as any,
+    } as any,
+  })
+  expect(
+    countCmd(recorded.slice(before), "clear-status opencode"),
+  ).toBe(1)
+})
+
+test("server.instance.disposed drops pending requests so the next session starts clean", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "server.instance.disposed",
+      properties: { directory: "/tmp/x" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  // After dispose a fresh busy event must flip back to 'working' — proving
+  // the pending map was cleared (otherwise isWaitingForInput would suppress).
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s2", status: { type: "busy" } },
+    } as any,
+  })
+  expect(
+    countCmd(recorded.slice(before), "set-status opencode working"),
+  ).toBe(1)
+})
+
+test("global.disposed (v2 SDK) also clears the sidebar status", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "global.disposed",
+      properties: {} as any,
+    } as any,
+  })
+  expect(
+    countCmd(recorded.slice(before), "clear-status opencode"),
+  ).toBe(1)
+})
+
+// ===========================================================================
 // Splits: gated by config + resolver
 // ===========================================================================
 
