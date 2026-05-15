@@ -22,6 +22,7 @@ const {
   sendToSurface,
   sendKeyToSurface,
   closeSurface,
+  renameTab,
   isInCmux,
 } = cmux
 
@@ -39,7 +40,9 @@ type Recorded = {
 
 type ResponseScript = {
   stdout?: string
+  stderr?: string
   exitCode?: number
+  throwError?: Error
 }
 
 function makeFakeShell(scripts: Array<ResponseScript> = []) {
@@ -69,11 +72,27 @@ function makeFakeShell(scripts: Array<ResponseScript> = []) {
 
   function makePromise(rec: Recorded): any {
     const script = scripts[scriptIdx++] ?? {}
+    if (script.throwError) {
+      const p: any = Promise.reject(script.throwError)
+      p.quiet = () => {
+        rec.quiet = true
+        return p
+      }
+      p.nothrow = () => {
+        rec.nothrow = true
+        return p
+      }
+      p.cwd = () => p
+      p.env = () => p
+      p.throws = () => p
+      return p
+    }
     const stdoutStr = script.stdout ?? ""
+    const stderrStr = script.stderr ?? ""
     const exitCode = script.exitCode ?? 0
     const output = {
       stdout: Buffer.from(stdoutStr),
-      stderr: Buffer.alloc(0),
+      stderr: Buffer.from(stderrStr),
       exitCode,
       text: (_enc?: BufferEncoding) => stdoutStr,
       json: () => JSON.parse(stdoutStr),
@@ -257,8 +276,32 @@ test("sendKeyToSurface invokes cmux send-key with --surface and the key", async 
   expect(recorded[0].command).toBe("cmux send-key --surface surface:2 enter")
 })
 
-test("closeSurface invokes cmux close-surface --surface <id>", async () => {
+test("closeSurface returns ok=true on a successful close", async () => {
   const { shell, recorded } = makeFakeShell()
-  await closeSurface(shell, "surface:4")
+  const result = await closeSurface(shell, "surface:4")
   expect(recorded[0].command).toBe("cmux close-surface --surface surface:4")
+  expect(result).toEqual({ ok: true })
+})
+
+test("closeSurface returns stderr when cmux exits non-zero", async () => {
+  const { shell } = makeFakeShell([{ exitCode: 7, stderr: "surface not found" }])
+  const result = await closeSurface(shell, "surface:4")
+  expect(result).toEqual({ ok: false, error: "surface not found" })
+})
+
+test("closeSurface returns thrown error messages", async () => {
+  const { shell } = makeFakeShell([{ throwError: new Error("boom") }])
+  const result = await closeSurface(shell, "surface:4")
+  expect(result).toEqual({ ok: false, error: "boom" })
+})
+
+test("renameTab invokes cmux rename-tab with surface and title", async () => {
+  const { shell, recorded } = makeFakeShell()
+  await renameTab(shell, "surface:4", "✓ Subagent")
+  expect(recorded[0].command).toBe("cmux rename-tab --surface surface:4 ✓ Subagent")
+})
+
+test("renameTab swallows shell errors", async () => {
+  const { shell } = makeFakeShell([{ throwError: new Error("rename failed") }])
+  await expect(renameTab(shell, "surface:4", "x")).resolves.toBeUndefined()
 })

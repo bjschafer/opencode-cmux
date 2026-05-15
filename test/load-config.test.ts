@@ -28,7 +28,66 @@ test("missing file returns defaults without warning (ENOENT is the expected case
   const cfg = loadConfig(join(tmpDir, "does-not-exist.json"))
   expect(cfg.splits).toBe(false)
   expect(cfg.notifications.done).toBe(true)
+  expect(cfg.splitClose.success).toBe("keep")
+  expect(cfg.splitClose.error).toBe("close")
   expect(warnings).toHaveLength(0)
+})
+
+test("valid splitClose config is honoured", () => {
+  writeFileSync(
+    configPath,
+    JSON.stringify({ splitClose: { success: "close", error: "keep" } }),
+    "utf-8",
+  )
+  const cfg = loadConfig(configPath)
+  expect(cfg.splitClose.success).toBe("close")
+  expect(cfg.splitClose.error).toBe("keep")
+  expect(warnings).toHaveLength(0)
+})
+
+test("missing splitClose keeps defaults", () => {
+  writeFileSync(configPath, JSON.stringify({ splits: true }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.splitClose.success).toBe("keep")
+  expect(cfg.splitClose.error).toBe("close")
+})
+
+test("invalid splitClose.success warns and falls back to default", () => {
+  writeFileSync(
+    configPath,
+    JSON.stringify({ splitClose: { success: "later", error: "keep" } }),
+    "utf-8",
+  )
+  const cfg = loadConfig(configPath)
+  expect(cfg.splitClose.success).toBe("keep")
+  expect(cfg.splitClose.error).toBe("keep")
+  expect(warnings.some((w) => w.includes("config.splitClose.success ignored"))).toBe(
+    true,
+  )
+})
+
+test("invalid splitClose.error warns and falls back to default", () => {
+  writeFileSync(
+    configPath,
+    JSON.stringify({ splitClose: { success: "close", error: 1 } }),
+    "utf-8",
+  )
+  const cfg = loadConfig(configPath)
+  expect(cfg.splitClose.success).toBe("close")
+  expect(cfg.splitClose.error).toBe("close")
+  expect(warnings.some((w) => w.includes("config.splitClose.error ignored"))).toBe(
+    true,
+  )
+})
+
+test("non-object splitClose warns and keeps defaults", () => {
+  writeFileSync(configPath, JSON.stringify({ splitClose: [] }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.splitClose.success).toBe("keep")
+  expect(cfg.splitClose.error).toBe("close")
+  expect(
+    warnings.some((w) => w.includes("config.splitClose ignored") && w.includes("array")),
+  ).toBe(true)
 })
 
 test("malformed JSON warns and returns defaults", () => {

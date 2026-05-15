@@ -39,6 +39,10 @@ Create `~/.config/opencode/opencode-cmux.json` to customize plugin behavior:
 ```json
 {
   "splits": true,
+  "splitClose": {
+    "success": "keep",
+    "error": "close"
+  },
   "notifications": {
     "done": false
   }
@@ -52,6 +56,8 @@ Create `~/.config/opencode/opencode-cmux.json` to customize plugin behavior:
 | `notifications.permission` | boolean | `true`  | Show a popup when OpenCode requests a permission         |
 | `notifications.question`   | boolean | `true`  | Show a popup when OpenCode asks a clarifying question    |
 | `notifications.error`      | boolean | `true`  | Show a popup when a session errors                       |
+| `splitClose.success`       | string  | `"keep"` | Subagent success behavior: `"keep"` or `"close"`      |
+| `splitClose.error`         | string  | `"close"` | Subagent error behavior: `"keep"` or `"close"`        |
 
 If the file does not exist or any key is omitted, defaults are used. Each notification type can be toggled independently — useful when running multiple agents in parallel and per-turn `Done` popups become noisy.
 
@@ -64,6 +70,8 @@ opencode --port 0  # binds to first available port
 ```
 
 Without `--port`, splits are silently skipped even when enabled.
+
+By default, successful subagents keep their split and the tab is renamed with `✓`, while errored subagents are closed immediately (or renamed with `✗` when configured to keep). Before closing a split, the plugin sends `Ctrl+C` to `opencode attach` twice so the TUI exits cleanly; if there is buffered input in that attach session, the first keypress clears it.
 
 ## What it does
 

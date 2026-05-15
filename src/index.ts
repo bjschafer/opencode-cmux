@@ -13,6 +13,7 @@ import {
   focusSurface,
   sendToSurface,
   sendKeyToSurface,
+  renameTab,
   type SplitDirection,
 } from "./cmux.js"
 
@@ -177,11 +178,18 @@ export type PluginConfig = {
     question: boolean
     error: boolean
   }
+  splitClose: {
+    success: SplitCloseMode
+    error: SplitCloseMode
+  }
 }
+
+export type SplitCloseMode = "close" | "keep"
 
 const DEFAULT_CONFIG: PluginConfig = {
   splits: false,
   notifications: { done: true, permission: true, question: true, error: true },
+  splitClose: { success: "keep", error: "close" },
 }
 
 function defaultConfigPath(): string {
@@ -207,6 +215,7 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
   const result: PluginConfig = {
     splits: DEFAULT_CONFIG.splits,
     notifications: { ...DEFAULT_CONFIG.notifications },
+    splitClose: { ...DEFAULT_CONFIG.splitClose },
   }
 
   let raw: string
@@ -276,6 +285,33 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
         : typeof config.notifications
       console.warn(
         `[opencode-cmux] config.notifications ignored: expected object, got ${got}`,
+      )
+    }
+  }
+
+  if (config.splitClose !== undefined) {
+    if (
+      typeof config.splitClose === "object" &&
+      config.splitClose !== null &&
+      !Array.isArray(config.splitClose)
+    ) {
+      const sc = config.splitClose as Record<string, unknown>
+      for (const key of ["success", "error"] as const) {
+        const v = sc[key]
+        if (v === undefined) continue
+        if (v === "close" || v === "keep") result.splitClose[key] = v
+        else {
+          console.warn(
+            `[opencode-cmux] config.splitClose.${key} ignored: expected \"close\" | \"keep\", got ${typeof v}`,
+          )
+        }
+      }
+    } else {
+      const got = Array.isArray(config.splitClose)
+        ? "array"
+        : typeof config.splitClose
+      console.warn(
+        `[opencode-cmux] config.splitClose ignored: expected object, got ${got}`,
       )
     }
   }
@@ -452,7 +488,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
     agentCount = 0
   }
 
-  function removeAndClose(sessionId: string): void {
+  async function removeAndClose(sessionId: string): Promise<void> {
     const surfaceId = activeSplits.get(sessionId)
     if (!surfaceId) return
     activeSplits.delete(sessionId)
@@ -461,7 +497,18 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
     // bail before calling createSplit. Avoid issuing closeSurface for the
     // sentinel since cmux does not know about it.
     if (surfaceId !== PENDING_SPLIT) {
-      closeSurface($, surfaceId).catch(() => {})
+      await sendKeyToSurface($, surfaceId, "C-c")
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await sendKeyToSurface($, surfaceId, "C-c")
+      await new Promise((resolve) => setTimeout(resolve, 100))
+
+      const result = await closeSurface($, surfaceId)
+      if (!result.ok) {
+        await log($, `close-surface failed for ${surfaceId}: ${result.error}`, {
+          level: "warn",
+          source: "opencode-cmux",
+        })
+      }
       // Clear the closed surface from the row frontier so subsequent splits
       // past the initial 3x3 grid (n >= 3) do not target a dead surface,
       // which would cause cmux new-split to fail and silently abort split
@@ -616,7 +663,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
 
       if (e.type === "session.deleted") {
         const info = e.properties.info
-        if (info?.id) removeAndClose(info.id)
+        if (info?.id) await removeAndClose(info.id)
         return
       }
 
@@ -651,7 +698,14 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
               source: "opencode",
             })
 
-            removeAndClose(sessionID)
+            if (cfg.splitClose.success === "close") {
+              await removeAndClose(sessionID)
+            } else {
+              const surfaceId = activeSplits.get(sessionID)
+              if (surfaceId && surfaceId !== PENDING_SPLIT) {
+                await renameTab($, surfaceId, `✓ ${title}`)
+              }
+            }
           }
           return
         }
@@ -701,7 +755,16 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
           await clearStatus($, "opencode")
         }
 
-        if (sessionID) removeAndClose(sessionID)
+        if (sessionID) {
+          if (cfg.splitClose.error === "close") {
+            await removeAndClose(sessionID)
+          } else {
+            const surfaceId = activeSplits.get(sessionID)
+            if (surfaceId && surfaceId !== PENDING_SPLIT) {
+              await renameTab($, surfaceId, `✗ ${title}`)
+            }
+          }
+        }
         return
       }
 

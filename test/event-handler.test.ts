@@ -28,7 +28,7 @@ type PluginConfig = ReturnType<typeof indexMod.loadConfig>
 // ---------------------------------------------------------------------------
 
 type Recorded = { command: string }
-type ResponseScript = { stdout?: string; exitCode?: number }
+type ResponseScript = { stdout?: string; stderr?: string; exitCode?: number }
 
 function makeFakeShell(scripts: Array<ResponseScript> = []) {
   const recorded: Recorded[] = []
@@ -58,10 +58,11 @@ function makeFakeShell(scripts: Array<ResponseScript> = []) {
   function makePromise(): any {
     const script = scripts[scriptIdx++] ?? {}
     const stdoutStr = script.stdout ?? ""
+    const stderrStr = script.stderr ?? ""
     const exitCode = script.exitCode ?? 0
     const output = {
       stdout: Buffer.from(stdoutStr),
-      stderr: Buffer.alloc(0),
+      stderr: Buffer.from(stderrStr),
       exitCode,
       text: () => stdoutStr,
       json: () => JSON.parse(stdoutStr),
@@ -119,10 +120,15 @@ function makeFakeClient(
 const DEFAULT_CONFIG: PluginConfig = {
   splits: false,
   notifications: { done: true, permission: true, question: true, error: true },
+  splitClose: { success: "keep", error: "close" },
 }
 
 function build(opts: {
-  config?: Partial<PluginConfig>
+  config?: {
+    splits?: PluginConfig["splits"]
+    notifications?: Partial<PluginConfig["notifications"]>
+    splitClose?: Partial<PluginConfig["splitClose"]>
+  }
   sessions?: Record<string, { title: string; parentID?: string }>
   resolverReturns?: string | null
   /** When set, takes precedence over resolverReturns. Useful for delays. */
@@ -135,6 +141,10 @@ function build(opts: {
     notifications: {
       ...DEFAULT_CONFIG.notifications,
       ...(opts.config?.notifications ?? {}),
+    },
+    splitClose: {
+      ...DEFAULT_CONFIG.splitClose,
+      ...(opts.config?.splitClose ?? {}),
     },
   }
   const client = makeFakeClient(opts.sessions ?? {})
@@ -218,6 +228,53 @@ test("session.status idle on a subagent only logs (no done notification)", async
   })
   expect(findCmd(recorded, "notification.create")).toBeUndefined()
   expect(findCmd(recorded, "cmux log")?.command).toContain("Subagent finished: Subagent")
+})
+
+test("subagent idle closes when splitClose.success is set to close", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { success: "close" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    shellScripts: [{ stdout: "OK surface:2 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "close-surface --surface surface:2")).toBeDefined()
+})
+
+test("subagent idle keeps split and renames tab when splitClose.success is keep", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { success: "keep" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    shellScripts: [{ stdout: "OK surface:3 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "rename-tab --surface surface:3 ✓ Subagent")).toBeDefined()
+  expect(findCmd(recorded, "close-surface --surface surface:3")).toBeUndefined()
 })
 
 test("notifications.done=false suppresses the desktop notification", async () => {
@@ -416,6 +473,53 @@ test("session.error with a sessionID only clears that session's pending state", 
   ).toBe(0)
 })
 
+test("session.error closes split when splitClose.error is set to close", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { error: "close" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    shellScripts: [{ stdout: "OK surface:4 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.error",
+      properties: { sessionID: "sub" } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "close-surface --surface surface:4")).toBeDefined()
+})
+
+test("session.error keeps split and renames tab when splitClose.error is keep", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { error: "keep" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    shellScripts: [{ stdout: "OK surface:5 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.error",
+      properties: { sessionID: "sub" } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "rename-tab --surface surface:5 ✗ Subagent")).toBeDefined()
+  expect(findCmd(recorded, "close-surface --surface surface:5")).toBeUndefined()
+})
+
 test("session.error without a sessionID clears everything (historical behavior)", async () => {
   const { hooks, recorded } = build({})
   await hooks.event!({
@@ -538,7 +642,7 @@ test("splits do nothing when config.splits is false", async () => {
 
 test("splits do nothing when serverUrlResolver returns null", async () => {
   const { hooks, recorded } = build({
-    config: { splits: true },
+    config: { splits: true, splitClose: { success: "close" } },
     resolverReturns: null,
   })
   await hooks.event!({
@@ -553,7 +657,7 @@ test("splits do nothing when serverUrlResolver returns null", async () => {
 test("first split (n=0) goes right from the original surface", async () => {
   process.env.CMUX_SURFACE_ID = "surface:0"
   const { hooks, recorded } = build({
-    config: { splits: true },
+    config: { splits: true, splitClose: { success: "close" } },
     resolverReturns: "http://localhost:4096",
     shellScripts: [{ stdout: "OK surface:1 workspace:1" }],
   })
@@ -574,7 +678,7 @@ test("session.deleted while split is PENDING cancels and does not orphan", async
   process.env.CMUX_SURFACE_ID = "surface:0"
   // Scripted output is consumed only if new-split actually runs.
   const { hooks, recorded } = build({
-    config: { splits: true },
+    config: { splits: true, splitClose: { success: "close" } },
     resolverReturns: "http://localhost:4096",
     shellScripts: [{ stdout: "OK surface:99 workspace:1" }],
   })
@@ -660,7 +764,7 @@ test("session.deleted during URL resolution cancels split before new-split runs"
 test("removeAndClose clears rowFrontier so later splits do not target a dead surface", async () => {
   process.env.CMUX_SURFACE_ID = "surface:0"
   const { hooks, recorded } = build({
-    config: { splits: true },
+    config: { splits: true, splitClose: { success: "close" } },
     resolverReturns: "http://localhost:4096",
     sessions: {
       "sub-a": { title: "A", parentID: "parent" },
@@ -700,4 +804,96 @@ test("removeAndClose clears rowFrontier so later splits do not target a dead sur
     r.command.includes("new-split") && r.command.includes("--surface surface:0"),
   )
   expect(subB).toBeDefined()
+})
+
+test("session.deleted sends Ctrl+C twice before closing the split", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true },
+    resolverReturns: "http://localhost:4096",
+    shellScripts: [{ stdout: "OK surface:7 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.deleted",
+      properties: { info: { id: "sub" } } as any,
+    } as any,
+  })
+  const firstCtrlC = recorded.findIndex((r) =>
+    r.command.includes("send-key --surface surface:7 C-c"),
+  )
+  const secondCtrlC = recorded.findIndex(
+    (r, idx) => idx > firstCtrlC && r.command.includes("send-key --surface surface:7 C-c"),
+  )
+  const close = recorded.findIndex((r) =>
+    r.command.includes("close-surface --surface surface:7"),
+  )
+  expect(firstCtrlC).toBeGreaterThanOrEqual(0)
+  expect(secondCtrlC).toBeGreaterThan(firstCtrlC)
+  expect(close).toBeGreaterThan(secondCtrlC)
+})
+
+test("session.deleted always closes even when splitClose keeps both outcomes", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: {
+      splits: true,
+      splitClose: { success: "keep", error: "keep" },
+    },
+    resolverReturns: "http://localhost:4096",
+    shellScripts: [{ stdout: "OK surface:8 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.deleted",
+      properties: { info: { id: "sub" } } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "close-surface --surface surface:8")).toBeDefined()
+})
+
+test("failed close-surface emits a warning log with the cmux error", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { success: "close" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    shellScripts: [
+      { stdout: "OK surface:9 workspace:1" },
+      {},
+      {},
+      {},
+      {},
+      {},
+      { exitCode: 1, stderr: "surface is busy" },
+    ],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  const warningLog = findCmd(recorded, "close-surface failed for surface:9")
+  expect(warningLog).toBeDefined()
+  expect(warningLog?.command).toContain("--level warning")
+  expect(warningLog?.command).toContain("--source opencode-cmux")
 })

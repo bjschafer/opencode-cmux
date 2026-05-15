@@ -180,11 +180,29 @@ export async function sendKeyToSurface(
 export async function closeSurface(
   $: Shell,
   surfaceId: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isInCmux()) return { ok: true }
+  try {
+    const result = await $`${CMUX} close-surface --surface ${surfaceId}`.quiet().nothrow()
+    if (result.exitCode !== 0) {
+      const stderr = result.stderr?.toString().trim() ?? ""
+      return { ok: false, error: stderr || `exit ${result.exitCode}` }
+    }
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export async function renameTab(
+  $: Shell,
+  surfaceId: string,
+  title: string,
 ): Promise<void> {
   if (!isInCmux()) return
   try {
-    await $`${CMUX} close-surface --surface ${surfaceId}`.quiet().nothrow()
+    await $`${CMUX} rename-tab --surface ${surfaceId} ${title}`.quiet().nothrow()
   } catch {
-    // swallow errors silently
+    // swallow — rename is a best-effort UX hint
   }
 }
