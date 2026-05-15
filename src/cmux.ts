@@ -111,6 +111,15 @@ export async function log(
   }
 }
 
+export async function clearLog($: Shell): Promise<void> {
+  if (!isInCmux()) return
+  try {
+    await $`${CMUX} clear-log`.quiet().nothrow()
+  } catch {
+    // swallow errors silently
+  }
+}
+
 export type SplitDirection = "right" | "down"
 
 /**

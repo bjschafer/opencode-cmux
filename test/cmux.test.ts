@@ -17,6 +17,7 @@ const {
   setStatus,
   clearStatus,
   log,
+  clearLog,
   createSplit,
   focusSurface,
   sendToSurface,
@@ -304,4 +305,15 @@ test("renameTab invokes cmux rename-tab with surface and title", async () => {
 test("renameTab swallows shell errors", async () => {
   const { shell } = makeFakeShell([{ throwError: new Error("rename failed") }])
   await expect(renameTab(shell, "surface:4", "x")).resolves.toBeUndefined()
+})
+
+test("clearLog invokes cmux clear-log", async () => {
+  const { shell, recorded } = makeFakeShell()
+  await clearLog(shell)
+  expect(recorded[0].command).toBe("cmux clear-log")
+})
+
+test("clearLog swallows shell errors", async () => {
+  const { shell } = makeFakeShell([{ throwError: new Error("clear failed") }])
+  await expect(clearLog(shell)).resolves.toBeUndefined()
 })

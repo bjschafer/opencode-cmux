@@ -8,6 +8,7 @@ import {
   setStatus,
   clearStatus,
   log,
+  clearLog,
   createSplit,
   closeSurface,
   focusSurface,
@@ -556,6 +557,21 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
     }
   }
 
+  /**
+   * Transition the sidebar back to the "working" state. Clears the latest
+   * log line (e.g. a stale "Done: …" or "Question: …" left over from the
+   * previous turn) so the grey line under the pill doesn't contradict the
+   * pill. Called from every code path that flips the pill back to working:
+   * session.status:busy, permission.replied, question.replied|rejected.
+   */
+  async function resumeWorking(): Promise<void> {
+    await clearLog($)
+    await setStatus($, "opencode", "working", {
+      icon: "terminal",
+      color: "#f59e0b",
+    })
+  }
+
   return {
     async event({ event }) {
       const e = event as RoutedEvent
@@ -672,10 +688,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
 
         if (status.type === "busy") {
           if (!isWaitingForInput()) {
-            await setStatus($, "opencode", "working", {
-              icon: "terminal",
-              color: "#f59e0b",
-            })
+            await resumeWorking()
           }
           return
         }
@@ -794,10 +807,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
         }
 
         if (!isWaitingForInput()) {
-          await setStatus($, "opencode", "working", {
-            icon: "terminal",
-            color: "#f59e0b",
-          })
+          await resumeWorking()
         }
         return
       }
@@ -826,10 +836,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
         }
 
         if (!isWaitingForInput()) {
-          await setStatus($, "opencode", "working", {
-            icon: "terminal",
-            color: "#f59e0b",
-          })
+          await resumeWorking()
         }
         return
       }

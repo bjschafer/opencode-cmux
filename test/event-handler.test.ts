@@ -897,3 +897,136 @@ test("failed close-surface emits a warning log with the cmux error", async () =>
   expect(warningLog?.command).toContain("--level warning")
   expect(warningLog?.command).toContain("--source opencode-cmux")
 })
+
+// ===========================================================================
+// clearLog on resume transitions
+// ===========================================================================
+
+test("session.status busy clears the stale log line before flipping the pill", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "busy" } },
+    } as any,
+  })
+  const clearIdx = recorded.findIndex((r) => r.command.includes("cmux clear-log"))
+  const workingIdx = recorded.findIndex((r) =>
+    r.command.includes("set-status opencode working"),
+  )
+  expect(clearIdx).toBeGreaterThanOrEqual(0)
+  expect(workingIdx).toBeGreaterThan(clearIdx)
+})
+
+test("session.status busy does not clear-log when waiting for input", async () => {
+  const { hooks, recorded } = build({})
+  // Seed a pending permission so isWaitingForInput() is true.
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "busy" } },
+    } as any,
+  })
+  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(0)
+})
+
+test("permission.replied clears the stale log when no other requests pending", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "Edit foo" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "permission.replied",
+      properties: { id: "p1", sessionID: "s1" } as any,
+    } as any,
+  })
+  const after = recorded.slice(before)
+  const clearIdx = after.findIndex((r) => r.command.includes("cmux clear-log"))
+  const workingIdx = after.findIndex((r) =>
+    r.command.includes("set-status opencode working"),
+  )
+  expect(clearIdx).toBeGreaterThanOrEqual(0)
+  expect(workingIdx).toBeGreaterThan(clearIdx)
+})
+
+test("permission.replied does not clear-log when another permission is still pending", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p1", sessionID: "s1", title: "First" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p2", sessionID: "s1", title: "Second" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "permission.replied",
+      properties: { id: "p1", sessionID: "s1" } as any,
+    } as any,
+  })
+  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(0)
+})
+
+test("question.replied clears the stale 'Question:' log line", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "question.asked",
+      properties: {
+        id: "q1",
+        sessionID: "s1",
+        questions: [{ header: "Pick one" }],
+      } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "question.replied",
+      properties: { id: "q1", sessionID: "s1" } as any,
+    } as any,
+  })
+  const after = recorded.slice(before)
+  expect(after.some((r) => r.command.includes("cmux clear-log"))).toBe(true)
+  expect(after.some((r) => r.command.includes("set-status opencode working"))).toBe(true)
+})
+
+test("question.rejected also clears the stale log line", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "question.asked",
+      properties: {
+        id: "q1",
+        sessionID: "s1",
+        questions: [{ header: "Pick one" }],
+      } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "question.rejected",
+      properties: { id: "q1", sessionID: "s1" } as any,
+    } as any,
+  })
+  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(1)
+})
