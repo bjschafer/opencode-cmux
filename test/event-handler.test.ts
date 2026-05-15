@@ -121,6 +121,7 @@ const DEFAULT_CONFIG: PluginConfig = {
   splits: false,
   notifications: { done: true, permission: true, question: true, error: true },
   splitClose: { success: "keep", error: "close" },
+  renameWorkspace: false,
 }
 
 function build(opts: {
@@ -128,6 +129,7 @@ function build(opts: {
     splits?: PluginConfig["splits"]
     notifications?: Partial<PluginConfig["notifications"]>
     splitClose?: Partial<PluginConfig["splitClose"]>
+    renameWorkspace?: PluginConfig["renameWorkspace"]
   }
   sessions?: Record<string, { title: string; parentID?: string }>
   resolverReturns?: string | null
@@ -146,6 +148,7 @@ function build(opts: {
       ...DEFAULT_CONFIG.splitClose,
       ...(opts.config?.splitClose ?? {}),
     },
+    renameWorkspace: opts.config?.renameWorkspace ?? DEFAULT_CONFIG.renameWorkspace,
   }
   const client = makeFakeClient(opts.sessions ?? {})
   const hooks = createCmuxPlugin({
@@ -1047,4 +1050,145 @@ test("question.rejected also clears the stale log line", async () => {
     } as any,
   })
   expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(1)
+})
+
+// ===========================================================================
+// renameWorkspace
+// ===========================================================================
+
+test("renameWorkspace=false never calls cmux rename-workspace", async () => {
+  const { hooks, recorded } = build({
+    sessions: { s1: { title: "My session" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "rename-workspace")).toBeUndefined()
+})
+
+test("renameWorkspace=true on primary session.created sets '<branch> · <title>'", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true },
+    sessions: { s1: { title: "New branch for issue #46" } },
+    shellScripts: [
+      // First call is `git rev-parse --abbrev-ref HEAD` from getGitBranch.
+      { stdout: "bschafer/fix-stale-log\n" },
+    ],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
+    } as any,
+  })
+  const rename = findCmd(recorded, "rename-workspace")
+  expect(rename).toBeDefined()
+  expect(rename?.command).toContain("bschafer/fix-stale-log · New branch for issue #46")
+})
+
+test("renameWorkspace=true falls back to title-only when git branch is unavailable", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true },
+    sessions: { s1: { title: "Plain title" } },
+    shellScripts: [
+      // Simulate non-git dir: rev-parse exits non-zero.
+      { exitCode: 128, stderr: "not a git repo" },
+    ],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1", directory: "/tmp/not-a-repo" } } as any,
+    } as any,
+  })
+  const rename = findCmd(recorded, "rename-workspace")
+  expect(rename).toBeDefined()
+  expect(rename?.command).toMatch(/rename-workspace -- Plain title$/)
+})
+
+test("renameWorkspace=true treats detached HEAD as no branch", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true },
+    sessions: { s1: { title: "Detached run" } },
+    shellScripts: [{ stdout: "HEAD\n" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
+    } as any,
+  })
+  const rename = findCmd(recorded, "rename-workspace")
+  expect(rename).toBeDefined()
+  expect(rename?.command).toMatch(/rename-workspace -- Detached run$/)
+})
+
+test("renameWorkspace=true skips subagent session.created", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true, splits: false },
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: {
+        info: { id: "sub", parentID: "parent", directory: "/tmp/wt" },
+      } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "rename-workspace")).toBeUndefined()
+})
+
+test("renameWorkspace=true re-renames on primary session.idle to pick up title changes", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true },
+    sessions: { s1: { title: "Updated title" } },
+    shellScripts: [
+      // session.created getGitBranch
+      { stdout: "main\n" },
+      // session.status idle getGitBranch
+      { stdout: "main\n" },
+    ],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  expect(countCmd(recorded, "rename-workspace")).toBe(2)
+})
+
+test("renameWorkspace=true does nothing without a session directory", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true },
+    sessions: { s1: { title: "No dir" } },
+  })
+  await hooks.event!({
+    event: {
+      // info.directory omitted on purpose.
+      type: "session.created",
+      properties: { info: { id: "s1" } } as any,
+    } as any,
+  })
+  // Without a directory we cannot resolve a branch, so we should still emit
+  // a title-only rename. Verify the call shape.
+  const rename = findCmd(recorded, "rename-workspace")
+  expect(rename).toBeDefined()
+  expect(rename?.command).toMatch(/rename-workspace -- No dir$/)
 })

@@ -25,6 +25,7 @@ const {
   sendKeyToSurface,
   closeSurface,
   renameTab,
+  renameWorkspace,
   isInCmux,
 } = cmux
 
@@ -344,4 +345,15 @@ test("markWorkspaceNotificationsRead swallows shell errors", async () => {
     { throwError: new Error("mark failed") },
   ])
   await expect(markWorkspaceNotificationsRead(shell)).resolves.toBeUndefined()
+})
+
+test("renameWorkspace passes title after -- so leading dashes are safe", async () => {
+  const { shell, recorded } = makeFakeShell()
+  await renameWorkspace(shell, "-weird title")
+  expect(recorded[0].command).toBe("cmux rename-workspace -- -weird title")
+})
+
+test("renameWorkspace swallows shell errors", async () => {
+  const { shell } = makeFakeShell([{ throwError: new Error("rename failed") }])
+  await expect(renameWorkspace(shell, "x")).resolves.toBeUndefined()
 })

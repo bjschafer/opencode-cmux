@@ -143,3 +143,28 @@ test("non-object notifications is rejected with a warning", () => {
     ),
   ).toBe(true)
 })
+
+test("renameWorkspace defaults to true when omitted", () => {
+  const cfg = loadConfig(join(tmpDir, "does-not-exist.json"))
+  expect(cfg.renameWorkspace).toBe(true)
+})
+
+test("renameWorkspace=false is honoured", () => {
+  writeFileSync(configPath, JSON.stringify({ renameWorkspace: false }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.renameWorkspace).toBe(false)
+  expect(warnings).toHaveLength(0)
+})
+
+test("non-boolean renameWorkspace warns and falls back to default", () => {
+  writeFileSync(configPath, JSON.stringify({ renameWorkspace: "yes" }), "utf-8")
+  const cfg = loadConfig(configPath)
+  expect(cfg.renameWorkspace).toBe(true)
+  expect(
+    warnings.some(
+      (w) =>
+        w.includes("config.renameWorkspace ignored") &&
+        w.includes("expected boolean, got string"),
+    ),
+  ).toBe(true)
+})
