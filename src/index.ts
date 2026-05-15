@@ -490,6 +490,12 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   const PENDING_SPLIT = "__pending__"
   const activeSplits = new Map<string, string>()
 
+  // Last title we wrote to the cmux workspace, used to skip no-op
+  // rename-workspace shell calls. session.updated fires for many reasons
+  // beyond title changes (message count, last activity, etc.), so we
+  // dedupe here rather than hitting the cmux CLI for every event.
+  let lastWorkspaceTitle: string | undefined
+
   // Rightmost surface in each of the 3 rows (top-right, bottom-right, bottom-left)
   // Used as split targets when adding new columns. Typed as a fixed 3-tuple so
   // the grid layout invariant is enforced at the type level.
@@ -623,6 +629,8 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
     const dir = sessionDirectories.get(sessionID)
     const branch = dir ? await getGitBranch(dir) : undefined
     const title = branch ? `${branch} · ${session.title}` : session.title
+    if (title === lastWorkspaceTitle) return
+    lastWorkspaceTitle = title
     await renameWorkspace($, title)
   }
 
@@ -770,6 +778,23 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
         if (info?.id) {
           sessionDirectories.delete(info.id)
           await removeAndClose(info.id)
+        }
+        return
+      }
+
+      // opencode refines the session title shortly after creation (derived
+      // from the first user message), but only fires session.updated to
+      // surface it — there is no dedicated title-changed event. We rename
+      // here so the cmux workspace title catches up while the session is
+      // still mid-turn; without this, the workspace stays on opencode's
+      // placeholder "New session - <timestamp>" until the session idles
+      // and our session.status:idle path re-renames. maybeRenameWorkspace
+      // dedupes against the last title written, so repeat session.updated
+      // events without a title change are no-ops.
+      if (e.type === "session.updated") {
+        const info = e.properties.info
+        if (info?.id && !info.parentID) {
+          await maybeRenameWorkspace(info.id)
         }
         return
       }

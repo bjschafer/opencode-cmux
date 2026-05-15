@@ -1141,15 +1141,23 @@ test("renameWorkspace=true skips subagent session.created", async () => {
   expect(findCmd(recorded, "rename-workspace")).toBeUndefined()
 })
 
-test("renameWorkspace=true re-renames on primary session.idle to pick up title changes", async () => {
+test("renameWorkspace=true dedupes when the resolved title has not changed", async () => {
+  // Without dedupe, session.updated fires for many reasons (message count,
+  // last-activity bumps) and we'd hit the cmux CLI on each one. Resolve the
+  // same title twice and assert we only call rename once. Scripts are
+  // positional across every shell call: indices 0 and 4 need to satisfy
+  // the two getGitBranch lookups; the slots between are rename-workspace,
+  // notification.create, and clear-status from the idle path, all of
+  // which ignore their script's stdout.
   const { hooks, recorded } = build({
     config: { renameWorkspace: true },
-    sessions: { s1: { title: "Updated title" } },
+    sessions: { s1: { title: "Stable title" } },
     shellScripts: [
-      // session.created getGitBranch
-      { stdout: "main\n" },
-      // session.status idle getGitBranch
-      { stdout: "main\n" },
+      { stdout: "main\n" }, // [0] session.created getGitBranch
+      {},                   // [1] first rename-workspace
+      {},                   // [2] notification.create (idle)
+      {},                   // [3] clear-status (idle)
+      { stdout: "main\n" }, // [4] session.status idle getGitBranch
     ],
   })
   await hooks.event!({
@@ -1164,7 +1172,87 @@ test("renameWorkspace=true re-renames on primary session.idle to pick up title c
       properties: { sessionID: "s1", status: { type: "idle" } },
     } as any,
   })
-  expect(countCmd(recorded, "rename-workspace")).toBe(2)
+  expect(countCmd(recorded, "rename-workspace")).toBe(1)
+})
+
+test("renameWorkspace=true re-renames when the session title actually changes", async () => {
+  const sessions: Record<string, { title: string; parentID?: string }> = {
+    s1: { title: "New session - 2026-05-15T22:00:00Z" },
+  }
+  // Scripts are positional across every shell call the plugin makes. The
+  // branch-lookup slots are [0] (session.created), [2] (session.updated),
+  // and [6] (idle, after notification.create and clear-status fire). The
+  // idle rename is deduped against the updated rename so its script slot
+  // is consumed only as far as the getGitBranch call.
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true },
+    sessions,
+    shellScripts: [
+      { stdout: "main\n" }, // [0] session.created getGitBranch
+      {},                   // [1] first rename-workspace
+      { stdout: "main\n" }, // [2] session.updated getGitBranch
+      {},                   // [3] second rename-workspace
+      {},                   // [4] idle notification.create
+      {},                   // [5] idle clear-status opencode
+      { stdout: "main\n" }, // [6] idle getGitBranch (rename skipped via dedupe)
+    ],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
+    } as any,
+  })
+  // opencode refines the title once the first user message lands.
+  sessions.s1.title = "Refactor sidebar channels"
+  await hooks.event!({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  const renames = recorded.filter((r) => r.command.includes("rename-workspace"))
+  expect(renames).toHaveLength(2)
+  expect(renames[0].command).toMatch(/rename-workspace -- main · New session/)
+  expect(renames[1].command).toMatch(
+    /rename-workspace -- main · Refactor sidebar channels$/,
+  )
+})
+
+test("session.updated for a subagent does not rename the workspace", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: true, splits: false },
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.updated",
+      properties: {
+        info: { id: "sub", parentID: "parent", directory: "/tmp/repo" },
+      } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "rename-workspace")).toBeUndefined()
+})
+
+test("session.updated is a no-op when renameWorkspace=false", async () => {
+  const { hooks, recorded } = build({
+    config: { renameWorkspace: false },
+    sessions: { s1: { title: "Real title" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
+    } as any,
+  })
+  expect(findCmd(recorded, "rename-workspace")).toBeUndefined()
 })
 
 test("renameWorkspace=true does nothing without a session directory", async () => {
