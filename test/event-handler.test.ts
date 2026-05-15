@@ -918,6 +918,24 @@ test("session.status busy clears the stale log line before flipping the pill", a
   expect(workingIdx).toBeGreaterThan(clearIdx)
 })
 
+test("session.status busy also marks queued notifications read so 'Done:' lines clear", async () => {
+  const { hooks, recorded } = build({})
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "busy" } },
+    } as any,
+  })
+  const markIdx = recorded.findIndex((r) =>
+    r.command.includes("mark-notification-read --workspace"),
+  )
+  const workingIdx = recorded.findIndex((r) =>
+    r.command.includes("set-status opencode working"),
+  )
+  expect(markIdx).toBeGreaterThanOrEqual(0)
+  expect(workingIdx).toBeGreaterThan(markIdx)
+})
+
 test("session.status busy does not clear-log when waiting for input", async () => {
   const { hooks, recorded } = build({})
   // Seed a pending permission so isWaitingForInput() is true.

@@ -18,6 +18,7 @@ const {
   clearStatus,
   log,
   clearLog,
+  markWorkspaceNotificationsRead,
   createSplit,
   focusSurface,
   sendToSurface,
@@ -316,4 +317,31 @@ test("clearLog invokes cmux clear-log", async () => {
 test("clearLog swallows shell errors", async () => {
   const { shell } = makeFakeShell([{ throwError: new Error("clear failed") }])
   await expect(clearLog(shell)).resolves.toBeUndefined()
+})
+
+test("markWorkspaceNotificationsRead targets CMUX_WORKSPACE_ID", async () => {
+  const { shell, recorded } = makeFakeShell()
+  await markWorkspaceNotificationsRead(shell)
+  expect(recorded[0].command).toBe(
+    `cmux mark-notification-read --workspace ${process.env.CMUX_WORKSPACE_ID}`,
+  )
+})
+
+test("markWorkspaceNotificationsRead is a no-op when CMUX_WORKSPACE_ID is unset", async () => {
+  const saved = process.env.CMUX_WORKSPACE_ID
+  delete process.env.CMUX_WORKSPACE_ID
+  try {
+    const { shell, recorded } = makeFakeShell()
+    await markWorkspaceNotificationsRead(shell)
+    expect(recorded).toEqual([])
+  } finally {
+    process.env.CMUX_WORKSPACE_ID = saved
+  }
+})
+
+test("markWorkspaceNotificationsRead swallows shell errors", async () => {
+  const { shell } = makeFakeShell([
+    { throwError: new Error("mark failed") },
+  ])
+  await expect(markWorkspaceNotificationsRead(shell)).resolves.toBeUndefined()
 })

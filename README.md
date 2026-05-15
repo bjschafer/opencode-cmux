@@ -77,12 +77,12 @@ By default, successful subagents keep their split and the tab is renamed with `â
 
 | Event | cmux action |
 |---|---|
-| Session starts working | Sidebar status: "working" (amber, terminal icon); previous log line cleared so a stale "Done:" / "Question:" doesn't linger under the pill |
+| Session starts working | Sidebar status: "working" (amber, terminal icon); previous log line cleared and queued notifications marked read so stale "Done:" / "Question:" lines don't linger under the pill |
 | Session completes (primary) | Desktop notification + log + clear status |
 | Session completes (subagent) | Log only (no notification spam) |
 | Session error | Desktop notification + log + clear status |
 | Permission requested | Desktop notification + sidebar status: "waiting" (red, lock icon) |
-| Permission/question answered | Log line cleared and status flipped back to "working" |
+| Permission/question answered | Log line cleared, notifications marked read, status flipped back to "working" |
 | AI has a question (`ask` tool) | Desktop notification + sidebar status: "question" (purple) |
 
 ## How it works

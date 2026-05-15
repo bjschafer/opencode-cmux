@@ -9,6 +9,7 @@ import {
   clearStatus,
   log,
   clearLog,
+  markWorkspaceNotificationsRead,
   createSplit,
   closeSurface,
   focusSurface,
@@ -558,14 +559,17 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   }
 
   /**
-   * Transition the sidebar back to the "working" state. Clears the latest
-   * log line (e.g. a stale "Done: …" or "Question: …" left over from the
-   * previous turn) so the grey line under the pill doesn't contradict the
-   * pill. Called from every code path that flips the pill back to working:
-   * session.status:busy, permission.replied, question.replied|rejected.
+   * Transition the sidebar back to the "working" state. cmux's sidebar
+   * surfaces the latest log line AND the most recent unread notifications
+   * under the status pill, so without cleanup a "Done: …" notification or
+   * a stale "Question: …" log line keeps contradicting the pill across the
+   * next turn. Clear both, then set the pill. Called from every code path
+   * that flips the pill back to working: session.status:busy,
+   * permission.replied, question.replied|rejected.
    */
   async function resumeWorking(): Promise<void> {
     await clearLog($)
+    await markWorkspaceNotificationsRead($)
     await setStatus($, "opencode", "working", {
       icon: "terminal",
       color: "#f59e0b",

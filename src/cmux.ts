@@ -120,6 +120,32 @@ export async function clearLog($: Shell): Promise<void> {
   }
 }
 
+/**
+ * Mark every notification in the current cmux workspace as read. cmux shows
+ * the most recent unread notifications as secondary lines under the sidebar
+ * status pill, so without this they linger (e.g. "Done: <title>") after the
+ * session has resumed work. The notifications remain in history; they just
+ * stop dominating the sidebar entry.
+ *
+ * No-op when CMUX_WORKSPACE_ID is unset because the cmux CLI requires an
+ * explicit selector for this command and does not fall back to the env var
+ * the way most other cmux commands do.
+ */
+export async function markWorkspaceNotificationsRead(
+  $: Shell,
+): Promise<void> {
+  if (!isInCmux()) return
+  const workspace = process.env.CMUX_WORKSPACE_ID
+  if (!workspace) return
+  try {
+    await $`${CMUX} mark-notification-read --workspace ${workspace}`
+      .quiet()
+      .nothrow()
+  } catch {
+    // swallow errors silently
+  }
+}
+
 export type SplitDirection = "right" | "down"
 
 /**
