@@ -281,6 +281,92 @@ test("subagent idle keeps split and renames tab when splitClose.success is keep"
   expect(findCmd(recorded, "close-surface --surface surface:3")).toBeUndefined()
 })
 
+test("tracked subagent idle closes when session lookup returns null", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { success: "close" } },
+    resolverReturns: "http://localhost:4096",
+    shellScripts: [{ stdout: "OK surface:4 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "close-surface --surface surface:4")).toBeDefined()
+  expect(findCmd(recorded, "notification.create")).toBeUndefined()
+  expect(findCmd(recorded, "clear-status opencode")).toBeUndefined()
+})
+
+test("tracked subagent idle closes while parent permission is pending", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { success: "close" } },
+    resolverReturns: "http://localhost:4096",
+    shellScripts: [{ stdout: "OK surface:6 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p-parent", sessionID: "parent", title: "Parent perm" } as any,
+    } as any,
+  })
+
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "close-surface --surface surface:6")).toBeDefined()
+
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "parent", status: { type: "busy" } },
+    } as any,
+  })
+  expect(countCmd(recorded.slice(before), "set-status opencode working")).toBe(0)
+})
+
+test("tracked subagent idle keep mode renames with id when session lookup returns null", async () => {
+  delete process.env.CMUX_SURFACE_ID
+  const { hooks, recorded } = build({
+    config: { splits: true, splitClose: { success: "keep" } },
+    resolverReturns: "http://localhost:4096",
+    shellScripts: [{ stdout: "OK surface:5 workspace:1" }],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  expect(findCmd(recorded, "rename-tab --surface surface:5 ✓ sub")).toBeDefined()
+  expect(findCmd(recorded, "notification.create")).toBeUndefined()
+  expect(findCmd(recorded, "clear-status opencode")).toBeUndefined()
+})
+
 test("notifications.done=false suppresses the desktop notification", async () => {
   const { hooks, recorded } = build({
     config: { notifications: { ...DEFAULT_CONFIG.notifications, done: false } },
@@ -549,6 +635,138 @@ test("session.error without a sessionID clears everything (historical behavior)"
   expect(
     countCmd(recorded.slice(before), "set-status opencode working"),
   ).toBe(1)
+})
+
+// ===========================================================================
+// Stale-pending recovery (the "stuck working pill" regression)
+//
+// Both gates below guard the same symptom: an entry leaks into
+// pendingPermissions / pendingQuestions, isWaitingForInput() returns true
+// forever, and every subsequent session.status:idle short-circuits without
+// calling clearStatus. The pill never clears — including across /new, which
+// reuses the same opencode runtime and therefore preserves the plugin's
+// in-memory state.
+// ===========================================================================
+
+test("session.deleted drops pending entries owned by the deleted session", async () => {
+  const { hooks, recorded } = build({
+    sessions: { s2: { title: "Another" } },
+  })
+  // Subagent (or any session) had a pending permission when it was killed
+  // without ever emitting permission.replied — exactly the leak path that
+  // jammed the working pill across /new before the fix.
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p-orphan", sessionID: "sub", title: "Edit x" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.deleted",
+      properties: { info: { id: "sub" } } as any,
+    } as any,
+  })
+
+  // A fresh primary session going idle must now clear the pill — proves
+  // the leaked entry was dropped, otherwise isWaitingForInput stays true
+  // and the early-return at the top of the idle branch suppresses
+  // clearStatus.
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s2", status: { type: "idle" } },
+    } as any,
+  })
+  expect(countCmd(recorded.slice(before), "clear-status opencode")).toBe(1)
+})
+
+test("session.deleted leaves other sessions' pending entries intact", async () => {
+  const { hooks, recorded } = build({})
+  // Two sessions with outstanding permissions; deleting one must not nuke
+  // the other (the parent still needs its "waiting" indicator).
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p-parent", sessionID: "parent", title: "x" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p-sub", sessionID: "sub", title: "y" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.deleted",
+      properties: { info: { id: "sub" } } as any,
+    } as any,
+  })
+  // Parent's pending permission survives → busy still suppressed.
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "parent", status: { type: "busy" } },
+    } as any,
+  })
+  expect(countCmd(recorded.slice(before), "set-status opencode working")).toBe(0)
+})
+
+test("session.status idle drops stale pending entries for the now-idle session", async () => {
+  const { hooks, recorded } = build({
+    sessions: { s1: { title: "Primary" } },
+  })
+  // Simulate a dropped permission.replied: the entry is in the map, but
+  // the session itself transitions to idle. The session cannot be idle
+  // while still actually waiting on its own input, so the entry is stale.
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p-stale", sessionID: "s1", title: "Edit x" } as any,
+    } as any,
+  })
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  // Idle clears the pill — proving the stale entry was dropped before
+  // the isWaitingForInput() guard.
+  expect(countCmd(recorded.slice(before), "clear-status opencode")).toBe(1)
+})
+
+test("session.status idle does not drop another session's pending entries", async () => {
+  const { hooks, recorded } = build({
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+  })
+  // Parent is waiting on its own permission; a subagent goes idle. The
+  // parent's entry must survive so the "waiting" pill is preserved.
+  await hooks.event!({
+    event: {
+      type: "permission.updated",
+      properties: { id: "p-parent", sessionID: "parent", title: "x" } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  // Parent's pending permission survives → busy still suppressed.
+  const before = recorded.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "parent", status: { type: "busy" } },
+    } as any,
+  })
+  expect(countCmd(recorded.slice(before), "set-status opencode working")).toBe(0)
 })
 
 // ===========================================================================
@@ -1068,14 +1286,10 @@ test("renameWorkspace=false never calls cmux rename-workspace", async () => {
   expect(findCmd(recorded, "rename-workspace")).toBeUndefined()
 })
 
-test("renameWorkspace=true on primary session.created sets '<branch> · <title>'", async () => {
+test("renameWorkspace=true on primary session.created sets the session title", async () => {
   const { hooks, recorded } = build({
     config: { renameWorkspace: true },
     sessions: { s1: { title: "New branch for issue #46" } },
-    shellScripts: [
-      // First call is `git rev-parse --abbrev-ref HEAD` from getGitBranch.
-      { stdout: "bschafer/fix-stale-log\n" },
-    ],
   })
   await hooks.event!({
     event: {
@@ -1085,17 +1299,14 @@ test("renameWorkspace=true on primary session.created sets '<branch> · <title>'
   })
   const rename = findCmd(recorded, "rename-workspace")
   expect(rename).toBeDefined()
-  expect(rename?.command).toContain("bschafer/fix-stale-log · New branch for issue #46")
+  expect(rename?.command).toMatch(/rename-workspace -- New branch for issue #46$/)
+  expect(findCmd(recorded, "git -C")).toBeUndefined()
 })
 
-test("renameWorkspace=true falls back to title-only when git branch is unavailable", async () => {
+test("renameWorkspace=true does not inspect git before renaming", async () => {
   const { hooks, recorded } = build({
     config: { renameWorkspace: true },
     sessions: { s1: { title: "Plain title" } },
-    shellScripts: [
-      // Simulate non-git dir: rev-parse exits non-zero.
-      { exitCode: 128, stderr: "not a git repo" },
-    ],
   })
   await hooks.event!({
     event: {
@@ -1106,23 +1317,7 @@ test("renameWorkspace=true falls back to title-only when git branch is unavailab
   const rename = findCmd(recorded, "rename-workspace")
   expect(rename).toBeDefined()
   expect(rename?.command).toMatch(/rename-workspace -- Plain title$/)
-})
-
-test("renameWorkspace=true treats detached HEAD as no branch", async () => {
-  const { hooks, recorded } = build({
-    config: { renameWorkspace: true },
-    sessions: { s1: { title: "Detached run" } },
-    shellScripts: [{ stdout: "HEAD\n" }],
-  })
-  await hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "s1", directory: "/tmp/repo" } } as any,
-    } as any,
-  })
-  const rename = findCmd(recorded, "rename-workspace")
-  expect(rename).toBeDefined()
-  expect(rename?.command).toMatch(/rename-workspace -- Detached run$/)
+  expect(findCmd(recorded, "git -C")).toBeUndefined()
 })
 
 test("renameWorkspace=true skips subagent session.created", async () => {
@@ -1142,23 +1337,9 @@ test("renameWorkspace=true skips subagent session.created", async () => {
 })
 
 test("renameWorkspace=true dedupes when the resolved title has not changed", async () => {
-  // Without dedupe, session.updated fires for many reasons (message count,
-  // last-activity bumps) and we'd hit the cmux CLI on each one. Resolve the
-  // same title twice and assert we only call rename once. Scripts are
-  // positional across every shell call: indices 0 and 4 need to satisfy
-  // the two getGitBranch lookups; the slots between are rename-workspace,
-  // notification.create, and clear-status from the idle path, all of
-  // which ignore their script's stdout.
   const { hooks, recorded } = build({
     config: { renameWorkspace: true },
     sessions: { s1: { title: "Stable title" } },
-    shellScripts: [
-      { stdout: "main\n" }, // [0] session.created getGitBranch
-      {},                   // [1] first rename-workspace
-      {},                   // [2] notification.create (idle)
-      {},                   // [3] clear-status (idle)
-      { stdout: "main\n" }, // [4] session.status idle getGitBranch
-    ],
   })
   await hooks.event!({
     event: {
@@ -1179,23 +1360,9 @@ test("renameWorkspace=true re-renames when the session title actually changes", 
   const sessions: Record<string, { title: string; parentID?: string }> = {
     s1: { title: "New session - 2026-05-15T22:00:00Z" },
   }
-  // Scripts are positional across every shell call the plugin makes. The
-  // branch-lookup slots are [0] (session.created), [2] (session.updated),
-  // and [6] (idle, after notification.create and clear-status fire). The
-  // idle rename is deduped against the updated rename so its script slot
-  // is consumed only as far as the getGitBranch call.
   const { hooks, recorded } = build({
     config: { renameWorkspace: true },
     sessions,
-    shellScripts: [
-      { stdout: "main\n" }, // [0] session.created getGitBranch
-      {},                   // [1] first rename-workspace
-      { stdout: "main\n" }, // [2] session.updated getGitBranch
-      {},                   // [3] second rename-workspace
-      {},                   // [4] idle notification.create
-      {},                   // [5] idle clear-status opencode
-      { stdout: "main\n" }, // [6] idle getGitBranch (rename skipped via dedupe)
-    ],
   })
   await hooks.event!({
     event: {
@@ -1219,10 +1386,11 @@ test("renameWorkspace=true re-renames when the session title actually changes", 
   })
   const renames = recorded.filter((r) => r.command.includes("rename-workspace"))
   expect(renames).toHaveLength(2)
-  expect(renames[0].command).toMatch(/rename-workspace -- main · New session/)
+  expect(renames[0].command).toMatch(/rename-workspace -- New session/)
   expect(renames[1].command).toMatch(
-    /rename-workspace -- main · Refactor sidebar channels$/,
+    /rename-workspace -- Refactor sidebar channels$/,
   )
+  expect(findCmd(recorded, "git -C")).toBeUndefined()
 })
 
 test("session.updated for a subagent does not rename the workspace", async () => {
@@ -1255,7 +1423,7 @@ test("session.updated is a no-op when renameWorkspace=false", async () => {
   expect(findCmd(recorded, "rename-workspace")).toBeUndefined()
 })
 
-test("renameWorkspace=true does nothing without a session directory", async () => {
+test("renameWorkspace=true ignores missing session directory", async () => {
   const { hooks, recorded } = build({
     config: { renameWorkspace: true },
     sessions: { s1: { title: "No dir" } },
@@ -1267,9 +1435,8 @@ test("renameWorkspace=true does nothing without a session directory", async () =
       properties: { info: { id: "s1" } } as any,
     } as any,
   })
-  // Without a directory we cannot resolve a branch, so we should still emit
-  // a title-only rename. Verify the call shape.
   const rename = findCmd(recorded, "rename-workspace")
   expect(rename).toBeDefined()
   expect(rename?.command).toMatch(/rename-workspace -- No dir$/)
+  expect(findCmd(recorded, "git -C")).toBeUndefined()
 })

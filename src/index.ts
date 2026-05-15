@@ -185,13 +185,8 @@ export type PluginConfig = {
     error: SplitCloseMode
   }
   /**
-   * When true, rename the cmux workspace to "<branch> · <session-title>" on
-   * primary session create/idle. Drops the "OC | " prefix that cmux's omo
-   * integration writes by default and surfaces the actual git branch (which
-   * cmux's auto-derived sidebar line gets wrong for worktrees).
-   *
-   * Subagent sessions are ignored — they live in their own splits whose tab
-   * titles are managed separately via renameTab.
+   * When true, rename the cmux workspace to the primary session title.
+   * Subagent sessions are ignored — their split tabs are managed via renameTab.
    */
   renameWorkspace: boolean
 }
@@ -474,12 +469,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   const pendingPermissions = new Map<string, string>()
   const pendingQuestions = new Map<string, string>()
 
-  // sessionID -> cwd reported by opencode on session.created. Used by the
-  // renameWorkspace path to look up the git branch for the session's actual
-  // working directory (which for subagents is a worktree, not the parent
-  // repo cmux's sidebar reads from).
-  const sessionDirectories = new Map<string, string>()
-
   const originalSurfaceId = process.env.CMUX_SURFACE_ID
 
   // activeSplits values are either a real surface id (e.g. "surface:5") or the
@@ -593,42 +582,14 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   }
 
   /**
-   * Resolve the current git branch for `dir` via `git rev-parse`. Returns
-   * undefined when the directory is not a git repository, HEAD is detached
-   * (rev-parse returns the literal "HEAD"), or the call fails. Used to
-   * populate the workspace title with the branch the session is actually on
-   * — cmux's auto-derived sidebar line is unreliable for worktrees, but
-   * `git -C <worktree-dir>` consistently resolves the right ref.
-   */
-  async function getGitBranch(dir: string): Promise<string | undefined> {
-    try {
-      const result = await $`git -C ${dir} rev-parse --abbrev-ref HEAD`
-        .quiet()
-        .nothrow()
-      if (result.exitCode !== 0) return undefined
-      const branch = result.text().trim()
-      if (!branch || branch === "HEAD") return undefined
-      return branch
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
    * Update the cmux workspace title for a primary session, when enabled.
-   * Format: "<branch> · <title>" — branch first so the truncated visible
-   * region surfaces the discriminator. Falls back to just the title when
-   * the branch is unavailable (non-git dir, detached HEAD, etc.).
-   *
    * No-op for subagent sessions; they have their own split tabs.
    */
   async function maybeRenameWorkspace(sessionID: string): Promise<void> {
     if (!cfg.renameWorkspace) return
     const session = await fetchSession(sessionID)
     if (!session || session.parentID) return
-    const dir = sessionDirectories.get(sessionID)
-    const branch = dir ? await getGitBranch(dir) : undefined
-    const title = branch ? `${branch} · ${session.title}` : session.title
+    const title = session.title
     if (title === lastWorkspaceTitle) return
     lastWorkspaceTitle = title
     await renameWorkspace($, title)
@@ -666,27 +627,17 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
       if (e.type === "server.instance.disposed" || e.type === "global.disposed") {
         pendingPermissions.clear()
         pendingQuestions.clear()
-        sessionDirectories.clear()
         await clearStatus($, "opencode")
         return
       }
 
       if (e.type === "session.created") {
         const info = e.properties.info
-        // Capture directory for branch resolution. Subagents commonly run
-        // in a different worktree than the primary; storing per session lets
-        // us look up the right path later regardless of which session fires
-        // the next event. The field is optional in the SDK type, so guard.
-        const dir = (info as { directory?: unknown } | undefined)?.directory
-        if (info?.id && typeof dir === "string" && dir.trim() !== "") {
-          sessionDirectories.set(info.id, dir.trim())
-        }
         if (info && !info.parentID) {
           // Awaited so tests can observe the rename and so a fast follow-up
           // event sees the title already updated. renameWorkspace is opt-in
-          // and short — three shell calls at most — and the splits branch
-          // below only runs for subagents (info.parentID set), so awaiting
-          // here cannot stall subagent split creation.
+          // and the splits branch below only runs for subagents (info.parentID
+          // set), so awaiting here cannot stall subagent split creation.
           await maybeRenameWorkspace(info.id)
         }
         if (splitsEnabled && info?.parentID) {
@@ -776,7 +727,19 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
       if (e.type === "session.deleted") {
         const info = e.properties.info
         if (info?.id) {
-          sessionDirectories.delete(info.id)
+          // Drop any pending permission/question entries owned by the
+          // deleted session. Without this, a session that was killed mid-
+          // request leaves an entry in the map forever, keeping
+          // isWaitingForInput() permanently true and suppressing both
+          // resumeWorking() and clearStatus() for every subsequent session
+          // — which manifests as a "working" pill that never clears, even
+          // after /new (which reuses the same runtime).
+          for (const [id, owner] of pendingPermissions) {
+            if (owner === info.id) pendingPermissions.delete(id)
+          }
+          for (const [id, owner] of pendingQuestions) {
+            if (owner === info.id) pendingQuestions.delete(id)
+          }
           await removeAndClose(info.id)
         }
         return
@@ -810,21 +773,25 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
         }
 
         if (status.type === "idle") {
-          if (isWaitingForInput()) {
-            return
+          // Safety net: an idle session cannot, by definition, still be
+          // waiting on its own permission/question reply. If we hold a
+          // pending entry for this session, it is stale — most likely
+          // because the matching *.replied event was dropped or arrived
+          // with an unexpected shape. Drop those entries before checking
+          // isWaitingForInput(), otherwise the pill would stay stuck on
+          // whatever it last was (typically "working") forever.
+          for (const [id, owner] of pendingPermissions) {
+            if (owner === sessionID) pendingPermissions.delete(id)
+          }
+          for (const [id, owner] of pendingQuestions) {
+            if (owner === sessionID) pendingQuestions.delete(id)
           }
 
           const session = await fetchSession(sessionID)
+          const isSubagent = activeSplits.has(sessionID) || !!session?.parentID
           const title = session?.title ?? sessionID
 
-          if (!session?.parentID) {
-            if (notifyOn.done) await notify($, { title: `Done: ${title}` })
-            await clearStatus($, "opencode")
-            // Re-rename in case the session title changed between create and
-            // idle (opencode refines titles as it learns more). No-op when
-            // renameWorkspace is disabled.
-            await maybeRenameWorkspace(sessionID)
-          } else {
+          if (isSubagent) {
             if (cfg.splitClose.success === "close") {
               await removeAndClose(sessionID)
             } else {
@@ -833,7 +800,19 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
                 await renameTab($, surfaceId, `✓ ${title}`)
               }
             }
+            return
           }
+
+          if (isWaitingForInput()) {
+            return
+          }
+
+          if (notifyOn.done) await notify($, { title: `Done: ${title}` })
+          await clearStatus($, "opencode")
+          // Re-rename in case the session title changed between create and
+          // idle (opencode refines titles as it learns more). No-op when
+          // renameWorkspace is disabled.
+          await maybeRenameWorkspace(sessionID)
           return
         }
       }
