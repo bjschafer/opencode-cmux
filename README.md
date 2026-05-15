@@ -77,14 +77,16 @@ By default, successful subagents keep their split and the tab is renamed with `â
 
 ## What it does
 
+The cmux sidebar status pill is the single source of truth for session state. Each transition just flips the pill (working / waiting / question / cleared); routine "Done"/"Permission requested"/"Question" sidebar log lines are intentionally not emitted because they duplicated the pill and lingered out-of-sync. Desktop notifications still fire for the events listed below so you get an alert when away from the terminal.
+
 | Event | cmux action |
 |---|---|
-| Session starts working | Sidebar status: "working" (amber, terminal icon); previous log line cleared and queued notifications marked read so stale "Done:" / "Question:" lines don't linger under the pill |
-| Session completes (primary) | Desktop notification + log + clear status |
-| Session completes (subagent) | Log only (no notification spam) |
-| Session error | Desktop notification + log + clear status |
+| Session starts working | Sidebar status: "working" (amber, terminal icon); already-read notifications are dismissed so stale "Done:" entries don't linger under the pill |
+| Session completes (primary) | Desktop notification + clear status |
+| Session completes (subagent) | Tab rename or surface close per `splitClose.success` (no notification spam) |
+| Session error | Desktop notification + clear status (unless another session is still waiting) |
 | Permission requested | Desktop notification + sidebar status: "waiting" (red, lock icon) |
-| Permission/question answered | Log line cleared, notifications marked read, status flipped back to "working" |
+| Permission/question answered | Already-read notifications dismissed, status flipped back to "working" |
 | AI has a question (`ask` tool) | Desktop notification + sidebar status: "question" (purple) |
 
 ## How it works

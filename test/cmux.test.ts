@@ -17,8 +17,7 @@ const {
   setStatus,
   clearStatus,
   log,
-  clearLog,
-  markWorkspaceNotificationsRead,
+  dismissReadNotifications,
   createSplit,
   focusSurface,
   sendToSurface,
@@ -309,42 +308,17 @@ test("renameTab swallows shell errors", async () => {
   await expect(renameTab(shell, "surface:4", "x")).resolves.toBeUndefined()
 })
 
-test("clearLog invokes cmux clear-log", async () => {
+test("dismissReadNotifications invokes cmux dismiss-notification --all-read", async () => {
   const { shell, recorded } = makeFakeShell()
-  await clearLog(shell)
-  expect(recorded[0].command).toBe("cmux clear-log")
+  await dismissReadNotifications(shell)
+  expect(recorded[0].command).toBe("cmux dismiss-notification --all-read")
 })
 
-test("clearLog swallows shell errors", async () => {
-  const { shell } = makeFakeShell([{ throwError: new Error("clear failed") }])
-  await expect(clearLog(shell)).resolves.toBeUndefined()
-})
-
-test("markWorkspaceNotificationsRead targets CMUX_WORKSPACE_ID", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await markWorkspaceNotificationsRead(shell)
-  expect(recorded[0].command).toBe(
-    `cmux mark-notification-read --workspace ${process.env.CMUX_WORKSPACE_ID}`,
-  )
-})
-
-test("markWorkspaceNotificationsRead is a no-op when CMUX_WORKSPACE_ID is unset", async () => {
-  const saved = process.env.CMUX_WORKSPACE_ID
-  delete process.env.CMUX_WORKSPACE_ID
-  try {
-    const { shell, recorded } = makeFakeShell()
-    await markWorkspaceNotificationsRead(shell)
-    expect(recorded).toEqual([])
-  } finally {
-    process.env.CMUX_WORKSPACE_ID = saved
-  }
-})
-
-test("markWorkspaceNotificationsRead swallows shell errors", async () => {
+test("dismissReadNotifications swallows shell errors", async () => {
   const { shell } = makeFakeShell([
-    { throwError: new Error("mark failed") },
+    { throwError: new Error("dismiss failed") },
   ])
-  await expect(markWorkspaceNotificationsRead(shell)).resolves.toBeUndefined()
+  await expect(dismissReadNotifications(shell)).resolves.toBeUndefined()
 })
 
 test("renameWorkspace passes title after -- so leading dashes are safe", async () => {

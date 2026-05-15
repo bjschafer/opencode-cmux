@@ -204,7 +204,7 @@ test("session.status busy is suppressed while a permission is pending", async ()
   expect(countCmd(recorded.slice(before), "set-status opencode working")).toBe(0)
 })
 
-test("session.status idle on a primary session notifies, logs, and clears", async () => {
+test("session.status idle on a primary session notifies and clears the pill", async () => {
   const { hooks, recorded } = build({
     sessions: { s1: { title: "My Primary" } },
   })
@@ -215,11 +215,12 @@ test("session.status idle on a primary session notifies, logs, and clears", asyn
     } as any,
   })
   expect(findCmd(recorded, "notification.create")?.command).toContain("Done: My Primary")
-  expect(findCmd(recorded, "cmux log")?.command).toContain("Done: My Primary")
   expect(findCmd(recorded, "clear-status opencode")).toBeDefined()
+  // No sidebar log line — the status pill clearing is the sole in-cmux signal.
+  expect(findCmd(recorded, "cmux log")).toBeUndefined()
 })
 
-test("session.status idle on a subagent only logs (no done notification)", async () => {
+test("session.status idle on a subagent emits no notification and no log", async () => {
   const { hooks, recorded } = build({
     sessions: { s2: { title: "Subagent", parentID: "s1" } },
   })
@@ -230,7 +231,7 @@ test("session.status idle on a subagent only logs (no done notification)", async
     } as any,
   })
   expect(findCmd(recorded, "notification.create")).toBeUndefined()
-  expect(findCmd(recorded, "cmux log")?.command).toContain("Subagent finished: Subagent")
+  expect(findCmd(recorded, "cmux log")).toBeUndefined()
 })
 
 test("subagent idle closes when splitClose.success is set to close", async () => {
@@ -292,8 +293,8 @@ test("notifications.done=false suppresses the desktop notification", async () =>
     } as any,
   })
   expect(findCmd(recorded, "notification.create")).toBeUndefined()
-  // The log still happens.
-  expect(findCmd(recorded, "cmux log")?.command).toContain("Done: Quiet")
+  // The status pill still clears on idle.
+  expect(findCmd(recorded, "clear-status opencode")).toBeDefined()
 })
 
 // ===========================================================================
@@ -873,9 +874,12 @@ test("failed close-surface emits a warning log with the cmux error", async () =>
     config: { splits: true, splitClose: { success: "close" } },
     resolverReturns: "http://localhost:4096",
     sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    // Scripts cover, in order, the calls fired by session.created
+    // (new-split, send, send-key) and the cleanup half of subagent idle
+    // (sendKey C-c, sendKey C-c, close-surface). The 6th script returns
+    // an error so we can assert the warning log fires.
     shellScripts: [
       { stdout: "OK surface:9 workspace:1" },
-      {},
       {},
       {},
       {},
@@ -902,10 +906,17 @@ test("failed close-surface emits a warning log with the cmux error", async () =>
 })
 
 // ===========================================================================
-// clearLog on resume transitions
+// dismiss read notifications on resume transitions
+//
+// cmux's sidebar surfaces the most recent notification under the status pill
+// regardless of read state, so a stale "Done: <title>" lingers next to a
+// fresh "working" pill on the next turn. resumeWorking dismisses already-read
+// notifications first, which removes that line from the sidebar.
 // ===========================================================================
 
-test("session.status busy clears the stale log line before flipping the pill", async () => {
+const DISMISS = "cmux dismiss-notification --all-read"
+
+test("session.status busy dismisses read notifications before flipping the pill", async () => {
   const { hooks, recorded } = build({})
   await hooks.event!({
     event: {
@@ -913,33 +924,15 @@ test("session.status busy clears the stale log line before flipping the pill", a
       properties: { sessionID: "s1", status: { type: "busy" } },
     } as any,
   })
-  const clearIdx = recorded.findIndex((r) => r.command.includes("cmux clear-log"))
+  const dismissIdx = recorded.findIndex((r) => r.command.includes(DISMISS))
   const workingIdx = recorded.findIndex((r) =>
     r.command.includes("set-status opencode working"),
   )
-  expect(clearIdx).toBeGreaterThanOrEqual(0)
-  expect(workingIdx).toBeGreaterThan(clearIdx)
+  expect(dismissIdx).toBeGreaterThanOrEqual(0)
+  expect(workingIdx).toBeGreaterThan(dismissIdx)
 })
 
-test("session.status busy also marks queued notifications read so 'Done:' lines clear", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "s1", status: { type: "busy" } },
-    } as any,
-  })
-  const markIdx = recorded.findIndex((r) =>
-    r.command.includes("mark-notification-read --workspace"),
-  )
-  const workingIdx = recorded.findIndex((r) =>
-    r.command.includes("set-status opencode working"),
-  )
-  expect(markIdx).toBeGreaterThanOrEqual(0)
-  expect(workingIdx).toBeGreaterThan(markIdx)
-})
-
-test("session.status busy does not clear-log when waiting for input", async () => {
+test("session.status busy does not dismiss notifications when waiting for input", async () => {
   const { hooks, recorded } = build({})
   // Seed a pending permission so isWaitingForInput() is true.
   await hooks.event!({
@@ -955,10 +948,10 @@ test("session.status busy does not clear-log when waiting for input", async () =
       properties: { sessionID: "s1", status: { type: "busy" } },
     } as any,
   })
-  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(0)
+  expect(countCmd(recorded.slice(before), DISMISS)).toBe(0)
 })
 
-test("permission.replied clears the stale log when no other requests pending", async () => {
+test("permission.replied dismisses read notifications when no other requests pending", async () => {
   const { hooks, recorded } = build({})
   await hooks.event!({
     event: {
@@ -974,15 +967,15 @@ test("permission.replied clears the stale log when no other requests pending", a
     } as any,
   })
   const after = recorded.slice(before)
-  const clearIdx = after.findIndex((r) => r.command.includes("cmux clear-log"))
+  const dismissIdx = after.findIndex((r) => r.command.includes(DISMISS))
   const workingIdx = after.findIndex((r) =>
     r.command.includes("set-status opencode working"),
   )
-  expect(clearIdx).toBeGreaterThanOrEqual(0)
-  expect(workingIdx).toBeGreaterThan(clearIdx)
+  expect(dismissIdx).toBeGreaterThanOrEqual(0)
+  expect(workingIdx).toBeGreaterThan(dismissIdx)
 })
 
-test("permission.replied does not clear-log when another permission is still pending", async () => {
+test("permission.replied does not dismiss when another permission is still pending", async () => {
   const { hooks, recorded } = build({})
   await hooks.event!({
     event: {
@@ -1003,10 +996,10 @@ test("permission.replied does not clear-log when another permission is still pen
       properties: { id: "p1", sessionID: "s1" } as any,
     } as any,
   })
-  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(0)
+  expect(countCmd(recorded.slice(before), DISMISS)).toBe(0)
 })
 
-test("question.replied clears the stale 'Question:' log line", async () => {
+test("question.replied dismisses read notifications and flips the pill back", async () => {
   const { hooks, recorded } = build({})
   await hooks.event!({
     event: {
@@ -1026,11 +1019,11 @@ test("question.replied clears the stale 'Question:' log line", async () => {
     } as any,
   })
   const after = recorded.slice(before)
-  expect(after.some((r) => r.command.includes("cmux clear-log"))).toBe(true)
+  expect(after.some((r) => r.command.includes(DISMISS))).toBe(true)
   expect(after.some((r) => r.command.includes("set-status opencode working"))).toBe(true)
 })
 
-test("question.rejected also clears the stale log line", async () => {
+test("question.rejected also dismisses read notifications", async () => {
   const { hooks, recorded } = build({})
   await hooks.event!({
     event: {
@@ -1049,7 +1042,7 @@ test("question.rejected also clears the stale log line", async () => {
       properties: { id: "q1", sessionID: "s1" } as any,
     } as any,
   })
-  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(1)
+  expect(countCmd(recorded.slice(before), DISMISS)).toBe(1)
 })
 
 // ===========================================================================

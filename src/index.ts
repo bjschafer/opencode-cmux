@@ -8,8 +8,7 @@ import {
   setStatus,
   clearStatus,
   log,
-  clearLog,
-  markWorkspaceNotificationsRead,
+  dismissReadNotifications,
   createSplit,
   closeSurface,
   focusSurface,
@@ -628,17 +627,16 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   }
 
   /**
-   * Transition the sidebar back to the "working" state. cmux's sidebar
-   * surfaces the latest log line AND the most recent unread notifications
-   * under the status pill, so without cleanup a "Done: …" notification or
-   * a stale "Question: …" log line keeps contradicting the pill across the
-   * next turn. Clear both, then set the pill. Called from every code path
-   * that flips the pill back to working: session.status:busy,
+   * Transition the sidebar back to the "working" state. cmux surfaces the
+   * most recent notification as a secondary line under the status pill
+   * regardless of read state, so without dismissing it a stale "Done: …"
+   * notification keeps contradicting the pill on the next turn. Dismiss
+   * already-read notifications, then set the pill. Called from every code
+   * path that flips the pill back to working: session.status:busy,
    * permission.replied, question.replied|rejected.
    */
   async function resumeWorking(): Promise<void> {
-    await clearLog($)
-    await markWorkspaceNotificationsRead($)
+    await dismissReadNotifications($)
     await setStatus($, "opencode", "working", {
       icon: "terminal",
       color: "#f59e0b",
@@ -796,18 +794,12 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
 
           if (!session?.parentID) {
             if (notifyOn.done) await notify($, { title: `Done: ${title}` })
-            await log($, `Done: ${title}`, { level: "success", source: "opencode" })
             await clearStatus($, "opencode")
             // Re-rename in case the session title changed between create and
             // idle (opencode refines titles as it learns more). No-op when
             // renameWorkspace is disabled.
             await maybeRenameWorkspace(sessionID)
           } else {
-            await log($, `Subagent finished: ${title}`, {
-              level: "info",
-              source: "opencode",
-            })
-
             if (cfg.splitClose.success === "close") {
               await removeAndClose(sessionID)
             } else {
@@ -852,10 +844,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
           : "unknown session"
 
         if (notifyOn.error) await notify($, { title: `Error: ${title}` })
-        await log($, `Error in session: ${title}`, {
-          level: "error",
-          source: "opencode",
-        })
         // Only clear the visible status if no other session is still waiting
         // on input. Otherwise we'd hide a parent's "waiting" indicator when
         // a subagent errors, leaving the user confused about what the UI
@@ -889,10 +877,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
           })
           if (notifyOn.permission)
             await notify($, { title: "Needs your permission", subtitle })
-          await log($, `Permission requested: ${subtitle}`, {
-            level: "info",
-            source: "opencode",
-          })
         }
         return
       }
@@ -922,7 +906,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
         })
         if (notifyOn.question)
           await notify($, { title: "Has a question", subtitle: header })
-        await log($, `Question: ${header}`, { level: "info", source: "opencode" })
         return
       }
 
@@ -945,10 +928,10 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
       // Dedupe against an already-pending request. The "permission.updated"
       // event path and this hook can both fire for the same Permission;
       // without this guard, whichever ran second emitted a duplicate
-      // notification, log, and status update. The event path has the
-      // mirror guard at the top of its branch. When no id is available
-      // (malformed payload) we fall through so the user still gets a
-      // notification — better noisy than silently dropped.
+      // notification and status update. The event path has the mirror guard
+      // at the top of its branch. When no id is available (malformed
+      // payload) we fall through so the user still gets a notification —
+      // better noisy than silently dropped.
       if (id && pendingPermissions.has(id)) return
 
       if (id) {
@@ -964,10 +947,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
       })
       if (notifyOn.permission)
         await notify($, { title: "Needs your permission", subtitle })
-      await log($, `Permission requested: ${subtitle}`, {
-        level: "info",
-        source: "opencode",
-      })
     },
   }
 }
