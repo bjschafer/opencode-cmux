@@ -215,14 +215,3 @@ export async function renameTab(
     // swallow — rename is a best-effort UX hint
   }
 }
-
-export async function renameWorkspace($: Shell, title: string): Promise<void> {
-  if (!isInCmux()) return
-  try {
-    // cmux rename-workspace defaults to $CMUX_WORKSPACE_ID. We use `--` so a
-    // title that begins with `-` is not parsed as a flag.
-    await $`${CMUX} rename-workspace -- ${title}`.quiet().nothrow()
-  } catch {
-    // swallow — rename is a best-effort UX hint
-  }
-}

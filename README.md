@@ -45,8 +45,7 @@ Create `~/.config/opencode/opencode-cmux.json` to customize plugin behavior:
   },
   "notifications": {
     "done": false
-  },
-  "renameWorkspace": true
+  }
 }
 ```
 
@@ -59,7 +58,6 @@ Create `~/.config/opencode/opencode-cmux.json` to customize plugin behavior:
 | `notifications.error`      | boolean | `true`  | Show a popup when a session errors                       |
 | `splitClose.success`       | string  | `"keep"` | Subagent success behavior: `"keep"` or `"close"`      |
 | `splitClose.error`         | string  | `"close"` | Subagent error behavior: `"keep"` or `"close"`        |
-| `renameWorkspace`          | boolean | `false` | Rename the cmux workspace to `"<branch> · <title>"` so the sidebar surfaces the session's actual branch (cmux's auto-derived branch line is unreliable for worktrees) |
 
 If the file does not exist or any key is omitted, defaults are used. Each notification type can be toggled independently — useful when running multiple agents in parallel and per-turn `Done` popups become noisy.
 

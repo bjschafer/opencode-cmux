@@ -15,7 +15,6 @@ import {
   sendToSurface,
   sendKeyToSurface,
   renameTab,
-  renameWorkspace,
   type SplitDirection,
 } from "./cmux.js"
 
@@ -184,16 +183,6 @@ export type PluginConfig = {
     success: SplitCloseMode
     error: SplitCloseMode
   }
-  /**
-   * When true, rename the cmux workspace to "<branch> · <session-title>" on
-   * primary session create/idle. Drops the "OC | " prefix that cmux's omo
-   * integration writes by default and surfaces the actual git branch (which
-   * cmux's auto-derived sidebar line gets wrong for worktrees).
-   *
-   * Subagent sessions are ignored — they live in their own splits whose tab
-   * titles are managed separately via renameTab.
-   */
-  renameWorkspace: boolean
 }
 
 export type SplitCloseMode = "close" | "keep"
@@ -202,7 +191,6 @@ const DEFAULT_CONFIG: PluginConfig = {
   splits: false,
   notifications: { done: true, permission: true, question: true, error: true },
   splitClose: { success: "keep", error: "close" },
-  renameWorkspace: false,
 }
 
 function defaultConfigPath(): string {
@@ -229,7 +217,6 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
     splits: DEFAULT_CONFIG.splits,
     notifications: { ...DEFAULT_CONFIG.notifications },
     splitClose: { ...DEFAULT_CONFIG.splitClose },
-    renameWorkspace: DEFAULT_CONFIG.renameWorkspace,
   }
 
   let raw: string
@@ -271,16 +258,6 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
       // ignored. The default (false) is preserved.
       console.warn(
         `[opencode-cmux] config.splits ignored: expected boolean, got ${typeof config.splits}`,
-      )
-    }
-  }
-
-  if (config.renameWorkspace !== undefined) {
-    if (config.renameWorkspace === true || config.renameWorkspace === false) {
-      result.renameWorkspace = config.renameWorkspace
-    } else {
-      console.warn(
-        `[opencode-cmux] config.renameWorkspace ignored: expected boolean, got ${typeof config.renameWorkspace}`,
       )
     }
   }
@@ -474,12 +451,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   const pendingPermissions = new Map<string, string>()
   const pendingQuestions = new Map<string, string>()
 
-  // sessionID -> cwd reported by opencode on session.created. Used by the
-  // renameWorkspace path to look up the git branch for the session's actual
-  // working directory (which for subagents is a worktree, not the parent
-  // repo cmux's sidebar reads from).
-  const sessionDirectories = new Map<string, string>()
-
   const originalSurfaceId = process.env.CMUX_SURFACE_ID
 
   // activeSplits values are either a real surface id (e.g. "surface:5") or the
@@ -587,46 +558,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   }
 
   /**
-   * Resolve the current git branch for `dir` via `git rev-parse`. Returns
-   * undefined when the directory is not a git repository, HEAD is detached
-   * (rev-parse returns the literal "HEAD"), or the call fails. Used to
-   * populate the workspace title with the branch the session is actually on
-   * — cmux's auto-derived sidebar line is unreliable for worktrees, but
-   * `git -C <worktree-dir>` consistently resolves the right ref.
-   */
-  async function getGitBranch(dir: string): Promise<string | undefined> {
-    try {
-      const result = await $`git -C ${dir} rev-parse --abbrev-ref HEAD`
-        .quiet()
-        .nothrow()
-      if (result.exitCode !== 0) return undefined
-      const branch = result.text().trim()
-      if (!branch || branch === "HEAD") return undefined
-      return branch
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
-   * Update the cmux workspace title for a primary session, when enabled.
-   * Format: "<branch> · <title>" — branch first so the truncated visible
-   * region surfaces the discriminator. Falls back to just the title when
-   * the branch is unavailable (non-git dir, detached HEAD, etc.).
-   *
-   * No-op for subagent sessions; they have their own split tabs.
-   */
-  async function maybeRenameWorkspace(sessionID: string): Promise<void> {
-    if (!cfg.renameWorkspace) return
-    const session = await fetchSession(sessionID)
-    if (!session || session.parentID) return
-    const dir = sessionDirectories.get(sessionID)
-    const branch = dir ? await getGitBranch(dir) : undefined
-    const title = branch ? `${branch} · ${session.title}` : session.title
-    await renameWorkspace($, title)
-  }
-
-  /**
    * Transition the sidebar back to the "working" state. Clears the latest
    * log line (e.g. a stale "Done: …" or "Question: …" left over from the
    * previous turn) so the grey line under the pill doesn't contradict the
@@ -656,29 +587,12 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
       if (e.type === "server.instance.disposed" || e.type === "global.disposed") {
         pendingPermissions.clear()
         pendingQuestions.clear()
-        sessionDirectories.clear()
         await clearStatus($, "opencode")
         return
       }
 
       if (e.type === "session.created") {
         const info = e.properties.info
-        // Capture directory for branch resolution. Subagents commonly run
-        // in a different worktree than the primary; storing per session lets
-        // us look up the right path later regardless of which session fires
-        // the next event. The field is optional in the SDK type, so guard.
-        const dir = (info as { directory?: unknown } | undefined)?.directory
-        if (info?.id && typeof dir === "string" && dir.trim() !== "") {
-          sessionDirectories.set(info.id, dir.trim())
-        }
-        if (info && !info.parentID) {
-          // Awaited so tests can observe the rename and so a fast follow-up
-          // event sees the title already updated. renameWorkspace is opt-in
-          // and short — three shell calls at most — and the splits branch
-          // below only runs for subagents (info.parentID set), so awaiting
-          // here cannot stall subagent split creation.
-          await maybeRenameWorkspace(info.id)
-        }
         if (splitsEnabled && info?.parentID) {
           // Reserve the slot BEFORE the first await. resolveServerUrl() may
           // take dozens of milliseconds (lsof), during which session.deleted
@@ -765,10 +679,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
 
       if (e.type === "session.deleted") {
         const info = e.properties.info
-        if (info?.id) {
-          sessionDirectories.delete(info.id)
-          await removeAndClose(info.id)
-        }
+        if (info?.id) await removeAndClose(info.id)
         return
       }
 
@@ -794,10 +705,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
             if (notifyOn.done) await notify($, { title: `Done: ${title}` })
             await log($, `Done: ${title}`, { level: "success", source: "opencode" })
             await clearStatus($, "opencode")
-            // Re-rename in case the session title changed between create and
-            // idle (opencode refines titles as it learns more). No-op when
-            // renameWorkspace is disabled.
-            await maybeRenameWorkspace(sessionID)
           } else {
             await log($, `Subagent finished: ${title}`, {
               level: "info",
