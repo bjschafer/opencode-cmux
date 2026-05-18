@@ -1,103 +1,36 @@
-// IMPORTANT: cmux.ts caches isInCmux() on first call. Set the env before
-// any import that pulls in cmux.ts so wrapper calls execute (and we can
-// observe them on the fake shell). Also pin a known TMUX_PANE so the pane
-// label is deterministic in tests.
+// IMPORTANT: src/cmux.ts captures CMUX_* env at module load. Set them before
+// importing so the wrappers think they're inside cmux. We also pin
+// CMUX_SURFACE_ID so the originalSurfaceId baseline is deterministic across
+// tests (some tests delete it intentionally to exercise the "no anchor"
+// path; afterEach restores).
 process.env.CMUX_WORKSPACE_ID = "test-workspace"
-delete process.env.TMUX_PANE
-delete process.env.CMUX_BUNDLED_CLI_PATH
-delete process.env.CMUX_SOCKET_PATH
+process.env.CMUX_TAB_ID = "test-tab"
+process.env.CMUX_SURFACE_ID = "test-surface"
 
 import { test, expect, afterEach } from "bun:test"
 import type { Hooks } from "@opencode-ai/plugin"
-
-// Reset env vars that individual tests mutate so a failing assertion can't
-// leak state into subsequent tests in this file (Bun runs tests serially
-// within a file but stops cleanup at the first throw if it lives in the
-// test body). CMUX_SURFACE_ID is captured by createCmuxPlugin at build time
-// so each new build() reads a clean value.
-afterEach(() => {
-  delete process.env.CMUX_SURFACE_ID
-})
+import { makeFakeRpc, type ScriptEntry, type RecordedCall } from "./_fake-rpc"
 
 const indexMod = await import("../src/index")
 const { createCmuxPlugin } = indexMod
 type PluginConfig = ReturnType<typeof indexMod.loadConfig>
 
-// ---------------------------------------------------------------------------
-// makeFakeShell (mirror of test/cmux.test.ts so each test file is standalone)
-// ---------------------------------------------------------------------------
+afterEach(() => {
+  // Some tests delete CMUX_SURFACE_ID to exercise the "no anchor surface"
+  // path; restore so subsequent tests start clean.
+  process.env.CMUX_SURFACE_ID = "test-surface"
+})
 
-type Recorded = { command: string }
-type ResponseScript = { stdout?: string; stderr?: string; exitCode?: number }
+// ===========================================================================
+// Test harness
+// ===========================================================================
 
-function makeFakeShell(scripts: Array<ResponseScript> = []) {
-  const recorded: Recorded[] = []
-  let scriptIdx = 0
-
-  function flatten(expr: unknown): string {
-    if (typeof expr === "string") return expr
-    if (typeof expr === "number" || typeof expr === "boolean") return String(expr)
-    if (Array.isArray(expr)) return expr.map(flatten).join(" ")
-    if (expr && typeof expr === "object") {
-      const raw = (expr as { raw?: unknown }).raw
-      if (typeof raw === "string") return raw
-      const toS = (expr as { toString?: () => string }).toString
-      if (typeof toS === "function") return toS.call(expr)
-    }
-    return String(expr)
-  }
-
-  function buildCommand(strings: TemplateStringsArray, exprs: unknown[]): string {
-    let out = strings[0] ?? ""
-    for (let i = 0; i < exprs.length; i++) {
-      out += flatten(exprs[i]) + (strings[i + 1] ?? "")
-    }
-    return out.replace(/\s+/g, " ").trim()
-  }
-
-  function makePromise(): any {
-    const script = scripts[scriptIdx++] ?? {}
-    const stdoutStr = script.stdout ?? ""
-    const stderrStr = script.stderr ?? ""
-    const exitCode = script.exitCode ?? 0
-    const output = {
-      stdout: Buffer.from(stdoutStr),
-      stderr: Buffer.from(stderrStr),
-      exitCode,
-      text: () => stdoutStr,
-      json: () => JSON.parse(stdoutStr),
-      arrayBuffer: () => Buffer.from(stdoutStr).buffer,
-      bytes: () => new Uint8Array(Buffer.from(stdoutStr)),
-      blob: () => new Blob([stdoutStr]),
-    }
-    const p: any = Promise.resolve(output)
-    p.quiet = () => p
-    p.nothrow = () => p
-    p.text = async () => stdoutStr
-    p.json = async () => JSON.parse(stdoutStr)
-    p.cwd = () => p
-    p.env = () => p
-    p.throws = () => p
-    return p
-  }
-
-  const shell: any = (strings: TemplateStringsArray, ...exprs: unknown[]) => {
-    recorded.push({ command: buildCommand(strings, exprs) })
-    return makePromise()
-  }
-  shell.braces = (p: string) => [p]
-  shell.escape = (s: string) => s
-  shell.env = () => shell
-  shell.cwd = () => shell
-  shell.nothrow = () => shell
-  shell.throws = () => shell
-
-  return { shell, recorded }
+const DEFAULT_CONFIG: PluginConfig = {
+  splits: false,
+  notifications: { done: true, error: true },
+  splitClose: { success: "keep", error: "close" },
+  renameWorkspace: false,
 }
-
-// ---------------------------------------------------------------------------
-// makeFakeClient — a minimal client.session.get that returns canned sessions
-// ---------------------------------------------------------------------------
 
 function makeFakeClient(
   sessions: Record<string, { title: string; parentID?: string }>,
@@ -113,29 +46,20 @@ function makeFakeClient(
   } as any
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-const DEFAULT_CONFIG: PluginConfig = {
-  splits: false,
-  notifications: { done: true, permission: true, question: true, error: true },
-  splitClose: { success: "keep", error: "close" },
-}
-
 function build(opts: {
   config?: {
-    splits?: PluginConfig["splits"]
+    splits?: boolean
     notifications?: Partial<PluginConfig["notifications"]>
     splitClose?: Partial<PluginConfig["splitClose"]>
+    renameWorkspace?: boolean
   }
   sessions?: Record<string, { title: string; parentID?: string }>
   resolverReturns?: string | null
-  /** When set, takes precedence over resolverReturns. Useful for delays. */
+  /** Override the resolver wholesale (e.g. for delay scenarios). */
   serverUrlResolver?: () => Promise<string | null>
-  shellScripts?: Array<ResponseScript>
+  scripts?: ScriptEntry[]
 }) {
-  const { shell, recorded } = makeFakeShell(opts.shellScripts ?? [])
+  const { rpc, calls, callsFor } = makeFakeRpc(opts.scripts ?? [])
   const config: PluginConfig = {
     splits: opts.config?.splits ?? DEFAULT_CONFIG.splits,
     notifications: {
@@ -146,63 +70,45 @@ function build(opts: {
       ...DEFAULT_CONFIG.splitClose,
       ...(opts.config?.splitClose ?? {}),
     },
+    renameWorkspace: opts.config?.renameWorkspace ?? DEFAULT_CONFIG.renameWorkspace,
   }
   const client = makeFakeClient(opts.sessions ?? {})
   const hooks = createCmuxPlugin({
     client,
-    $: shell,
+    rpc,
     config,
     serverUrlResolver:
       opts.serverUrlResolver ?? (async () => opts.resolverReturns ?? null),
   })
-  return { hooks: hooks as Required<Hooks>, shell, recorded, client }
+  return { hooks: hooks as Required<Hooks>, rpc, calls, callsFor, client }
 }
 
-function findCmd(recorded: Recorded[], needle: string): Recorded | undefined {
-  return recorded.find((r) => r.command.includes(needle))
+function findCall(calls: RecordedCall[], method: string): RecordedCall | undefined {
+  return calls.find((c) => c.method === method)
 }
 
-function countCmd(recorded: Recorded[], needle: string): number {
-  return recorded.filter((r) => r.command.includes(needle)).length
+function countCalls(calls: RecordedCall[], method: string): number {
+  return calls.filter((c) => c.method === method).length
 }
 
 // ===========================================================================
 // session.status
 // ===========================================================================
 
-test("session.status busy sets the 'working' status", async () => {
-  const { hooks, recorded } = build({})
+test("session.status:busy sets the 'working' status (no permission state in this plugin anymore)", async () => {
+  const { hooks, calls } = build({})
   await hooks.event!({
     event: {
       type: "session.status",
       properties: { sessionID: "s1", status: { type: "busy" } },
     } as any,
   })
-  expect(findCmd(recorded, "set-status opencode working")).toBeDefined()
+  const setStatus = findCall(calls, "status.set")
+  expect(setStatus?.params.text).toBe("working")
 })
 
-test("session.status busy is suppressed while a permission is pending", async () => {
-  const { hooks, recorded } = build({})
-  // First seed a pending permission.
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
-  })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "s1", status: { type: "busy" } },
-    } as any,
-  })
-  // No new set-status working entries (the pending state holds "waiting").
-  expect(countCmd(recorded.slice(before), "set-status opencode working")).toBe(0)
-})
-
-test("session.status idle on a primary session notifies, logs, and clears", async () => {
-  const { hooks, recorded } = build({
+test("session.status:idle on a primary session notifies Done and clears the pill", async () => {
+  const { hooks, calls } = build({
     sessions: { s1: { title: "My Primary" } },
   })
   await hooks.event!({
@@ -211,13 +117,13 @@ test("session.status idle on a primary session notifies, logs, and clears", asyn
       properties: { sessionID: "s1", status: { type: "idle" } },
     } as any,
   })
-  expect(findCmd(recorded, "notification.create")?.command).toContain("Done: My Primary")
-  expect(findCmd(recorded, "cmux log")?.command).toContain("Done: My Primary")
-  expect(findCmd(recorded, "clear-status opencode")).toBeDefined()
+  const notif = findCall(calls, "notification.create")
+  expect(notif?.params.title).toBe("Done: My Primary")
+  expect(findCall(calls, "status.clear")).toBeDefined()
 })
 
-test("session.status idle on a subagent only logs (no done notification)", async () => {
-  const { hooks, recorded } = build({
+test("session.status:idle on a subagent emits no Done notification", async () => {
+  const { hooks, calls } = build({
     sessions: { s2: { title: "Subagent", parentID: "s1" } },
   })
   await hooks.event!({
@@ -226,60 +132,12 @@ test("session.status idle on a subagent only logs (no done notification)", async
       properties: { sessionID: "s2", status: { type: "idle" } },
     } as any,
   })
-  expect(findCmd(recorded, "notification.create")).toBeUndefined()
-  expect(findCmd(recorded, "cmux log")?.command).toContain("Subagent finished: Subagent")
+  expect(findCall(calls, "notification.create")).toBeUndefined()
 })
 
-test("subagent idle closes when splitClose.success is set to close", async () => {
-  delete process.env.CMUX_SURFACE_ID
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { success: "close" } },
-    resolverReturns: "http://localhost:4096",
-    sessions: { sub: { title: "Subagent", parentID: "parent" } },
-    shellScripts: [{ stdout: "OK surface:2 workspace:1" }],
-  })
-  await hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub", parentID: "parent" } } as any,
-    } as any,
-  })
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "sub", status: { type: "idle" } },
-    } as any,
-  })
-  expect(findCmd(recorded, "close-surface --surface surface:2")).toBeDefined()
-})
-
-test("subagent idle keeps split and renames tab when splitClose.success is keep", async () => {
-  delete process.env.CMUX_SURFACE_ID
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { success: "keep" } },
-    resolverReturns: "http://localhost:4096",
-    sessions: { sub: { title: "Subagent", parentID: "parent" } },
-    shellScripts: [{ stdout: "OK surface:3 workspace:1" }],
-  })
-  await hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub", parentID: "parent" } } as any,
-    } as any,
-  })
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "sub", status: { type: "idle" } },
-    } as any,
-  })
-  expect(findCmd(recorded, "rename-tab --surface surface:3 ✓ Subagent")).toBeDefined()
-  expect(findCmd(recorded, "close-surface --surface surface:3")).toBeUndefined()
-})
-
-test("notifications.done=false suppresses the desktop notification", async () => {
-  const { hooks, recorded } = build({
-    config: { notifications: { ...DEFAULT_CONFIG.notifications, done: false } },
+test("notifications.done=false suppresses the Done notification but still clears the pill", async () => {
+  const { hooks, calls } = build({
+    config: { notifications: { done: false } },
     sessions: { s1: { title: "Quiet" } },
   })
   await hooks.event!({
@@ -288,348 +146,178 @@ test("notifications.done=false suppresses the desktop notification", async () =>
       properties: { sessionID: "s1", status: { type: "idle" } },
     } as any,
   })
-  expect(findCmd(recorded, "notification.create")).toBeUndefined()
-  // The log still happens.
-  expect(findCmd(recorded, "cmux log")?.command).toContain("Done: Quiet")
+  expect(findCall(calls, "notification.create")).toBeUndefined()
+  expect(findCall(calls, "status.clear")).toBeDefined()
 })
 
 // ===========================================================================
-// permission.updated / permission.replied
+// Last-assistant-text → Done notification body
 // ===========================================================================
 
-test("permission.updated tracks the pending request and notifies", async () => {
-  const { hooks, recorded } = build({})
+test("Done notification uses last assistant text as the body when present", async () => {
+  const { hooks, calls } = build({ sessions: { s1: { title: "T" } } })
+  // First record a message.updated to establish role=assistant.
   await hooks.event!({
     event: {
-      type: "permission.updated",
+      type: "message.updated",
       properties: {
-        id: "p1",
-        sessionID: "s1",
-        title: "Edit foo.ts",
+        info: { id: "m1", sessionID: "s1", role: "assistant" },
       } as any,
     } as any,
   })
-  expect(findCmd(recorded, "set-status opencode waiting")).toBeDefined()
-  expect(findCmd(recorded, "notification.create")?.command).toContain("Needs your permission")
-  expect(findCmd(recorded, "notification.create")?.command).toContain("Edit foo.ts")
-})
-
-test("duplicate permission.updated does not re-notify", async () => {
-  const { hooks, recorded } = build({})
-  const evt = {
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
-  }
-  await hooks.event!(evt)
-  await hooks.event!(evt)
-  expect(countCmd(recorded, "notification.create")).toBe(1)
-})
-
-test("permission.replied clears the pending entry and resumes 'working'", async () => {
-  const { hooks, recorded } = build({})
+  // Then a text part attached to that message.
   await hooks.event!({
     event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
-  })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "permission.replied",
-      properties: { id: "p1", sessionID: "s1" } as any,
-    } as any,
-  })
-  expect(
-    recorded.slice(before).some((r) => r.command.includes("set-status opencode working")),
-  ).toBe(true)
-})
-
-// ===========================================================================
-// permission.ask hook + event dedupe
-// ===========================================================================
-
-test("permission.ask hook + permission.updated event together produce one notification", async () => {
-  const { hooks, recorded } = build({})
-  await hooks["permission.ask"]!({
-    id: "p1",
-    sessionID: "s1",
-    title: "Edit foo.ts",
-  } as any, { status: "ask" } as any)
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
-  })
-  expect(countCmd(recorded, "notification.create")).toBe(1)
-})
-
-test("event-first then hook also produces a single notification", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
-  })
-  await hooks["permission.ask"]!({
-    id: "p1",
-    sessionID: "s1",
-    title: "Edit foo.ts",
-  } as any, { status: "ask" } as any)
-  expect(countCmd(recorded, "notification.create")).toBe(1)
-})
-
-// ===========================================================================
-// question.* (speculative events)
-// ===========================================================================
-
-test("question.asked tracks pending and notifies with the header", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "question.asked",
+      type: "message.part.updated",
       properties: {
-        id: "q1",
-        sessionID: "s1",
-        questions: [{ header: "Pick a model" }],
+        part: { type: "text", messageID: "m1", text: "All done — refactor landed." },
       } as any,
     } as any,
   })
-  expect(findCmd(recorded, "set-status opencode question")).toBeDefined()
-  expect(findCmd(recorded, "notification.create")?.command).toContain("Pick a model")
-})
-
-test("question.rejected clears the pending entry", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "question.asked",
-      properties: { id: "q1", sessionID: "s1", questions: [] } as any,
-    } as any,
-  })
-  await hooks.event!({
-    event: {
-      type: "question.rejected",
-      properties: { id: "q1", sessionID: "s1" } as any,
-    } as any,
-  })
-  // Now an idle event on the same session should notify done.
   await hooks.event!({
     event: {
       type: "session.status",
       properties: { sessionID: "s1", status: { type: "idle" } },
     } as any,
   })
-  // We don't have a session fixture, so title falls back to sessionID.
-  expect(findCmd(recorded, "Done: s1")).toBeDefined()
+  const notif = findCall(calls, "notification.create")
+  expect(notif?.params.title).toBe("Done: T")
+  expect(notif?.params.body).toBe("All done — refactor landed.")
 })
 
-// ===========================================================================
-// session.error scoping (Commit 6 regression lock)
-// ===========================================================================
-
-test("session.error with a sessionID only clears that session's pending state", async () => {
-  const { hooks, recorded } = build({})
-  // Parent has a pending permission, subagent has a pending question.
+test("user-role messages do not pollute the assistant snippet", async () => {
+  const { hooks, calls } = build({ sessions: { s1: { title: "T" } } })
   await hooks.event!({
     event: {
-      type: "permission.updated",
-      properties: { id: "p-parent", sessionID: "parent", title: "Parent perm" } as any,
+      type: "message.updated",
+      properties: {
+        info: { id: "m-user", sessionID: "s1", role: "user" },
+      } as any,
     } as any,
   })
   await hooks.event!({
     event: {
-      type: "question.asked",
-      properties: { id: "q-sub", sessionID: "sub", questions: [] } as any,
+      type: "message.part.updated",
+      properties: {
+        part: { type: "text", messageID: "m-user", text: "Please fix it" },
+      } as any,
     } as any,
   })
-  const beforeError = recorded.length
-  // Subagent errors.
-  await hooks.event!({
-    event: {
-      type: "session.error",
-      properties: { sessionID: "sub" } as any,
-    } as any,
-  })
-  // The parent still has a pending permission, so the visible status must
-  // not be cleared — otherwise the user loses the "waiting" indicator.
-  expect(countCmd(recorded.slice(beforeError), "clear-status opencode")).toBe(0)
-
-  const before = recorded.length
-  // Parent should still be in 'waiting' state — a new busy event must NOT
-  // flip the status to 'working'.
   await hooks.event!({
     event: {
       type: "session.status",
-      properties: { sessionID: "parent", status: { type: "busy" } },
+      properties: { sessionID: "s1", status: { type: "idle" } },
     } as any,
   })
-  expect(
-    countCmd(recorded.slice(before), "set-status opencode working"),
-  ).toBe(0)
+  const notif = findCall(calls, "notification.create")
+  // No assistant text recorded → body should be empty, not the user's prompt.
+  expect(notif?.params.body).toBe("")
 })
 
-test("session.error closes split when splitClose.error is set to close", async () => {
-  delete process.env.CMUX_SURFACE_ID
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { error: "close" } },
-    resolverReturns: "http://localhost:4096",
-    sessions: { sub: { title: "Subagent", parentID: "parent" } },
-    shellScripts: [{ stdout: "OK surface:4 workspace:1" }],
+test("assistant text snippet is truncated past 300 chars with an ellipsis", async () => {
+  const { hooks, calls } = build({ sessions: { s1: { title: "T" } } })
+  const long = "x".repeat(500)
+  await hooks.event!({
+    event: {
+      type: "message.updated",
+      properties: { info: { id: "m1", sessionID: "s1", role: "assistant" } } as any,
+    } as any,
   })
   await hooks.event!({
     event: {
-      type: "session.created",
-      properties: { info: { id: "sub", parentID: "parent" } } as any,
+      type: "message.part.updated",
+      properties: { part: { type: "text", messageID: "m1", text: long } } as any,
     } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  const body = String(findCall(calls, "notification.create")?.params.body)
+  expect(body.length).toBeLessThanOrEqual(300)
+  expect(body.endsWith("…")).toBe(true)
+})
+
+// ===========================================================================
+// session.error
+// ===========================================================================
+
+test("session.error emits an Error notification and clears the pill", async () => {
+  const { hooks, calls } = build({
+    sessions: { s1: { title: "Boom" } },
   })
   await hooks.event!({
     event: {
       type: "session.error",
-      properties: { sessionID: "sub" } as any,
+      properties: { sessionID: "s1" } as any,
     } as any,
   })
-  expect(findCmd(recorded, "close-surface --surface surface:4")).toBeDefined()
+  expect(findCall(calls, "notification.create")?.params.title).toBe("Error: Boom")
+  expect(findCall(calls, "status.clear")).toBeDefined()
 })
 
-test("session.error keeps split and renames tab when splitClose.error is keep", async () => {
-  delete process.env.CMUX_SURFACE_ID
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { error: "keep" } },
-    resolverReturns: "http://localhost:4096",
-    sessions: { sub: { title: "Subagent", parentID: "parent" } },
-    shellScripts: [{ stdout: "OK surface:5 workspace:1" }],
-  })
-  await hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub", parentID: "parent" } } as any,
-    } as any,
+test("notifications.error=false suppresses the error notification", async () => {
+  const { hooks, calls } = build({
+    config: { notifications: { error: false } },
+    sessions: { s1: { title: "Boom" } },
   })
   await hooks.event!({
     event: {
       type: "session.error",
-      properties: { sessionID: "sub" } as any,
+      properties: { sessionID: "s1" } as any,
     } as any,
   })
-  expect(findCmd(recorded, "rename-tab --surface surface:5 ✗ Subagent")).toBeDefined()
-  expect(findCmd(recorded, "close-surface --surface surface:5")).toBeUndefined()
+  expect(findCall(calls, "notification.create")).toBeUndefined()
+  // Pill still cleared.
+  expect(findCall(calls, "status.clear")).toBeDefined()
 })
 
-test("session.error without a sessionID clears everything (historical behavior)", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "x" } as any,
-    } as any,
-  })
+test("session.error without a sessionID falls back to 'unknown session'", async () => {
+  const { hooks, calls } = build({})
   await hooks.event!({
     event: {
       type: "session.error",
       properties: {} as any,
     } as any,
   })
-  const before = recorded.length
-  // Pending was cleared globally, so a busy event now flips to working.
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "s1", status: { type: "busy" } },
-    } as any,
-  })
-  expect(
-    countCmd(recorded.slice(before), "set-status opencode working"),
-  ).toBe(1)
+  expect(findCall(calls, "notification.create")?.params.title).toBe("Error: unknown session")
 })
 
 // ===========================================================================
-// Shutdown cleanup (server.instance.disposed / global.disposed)
+// Shutdown cleanup
 // ===========================================================================
 
 test("server.instance.disposed clears the sidebar status", async () => {
-  const { hooks, recorded } = build({})
-  // Seed a 'waiting' status via a pending permission so the dispose has
-  // something to clean up.
+  const { hooks, calls } = build({})
   await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
+    event: { type: "server.instance.disposed", properties: {} as any } as any,
   })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "server.instance.disposed",
-      properties: { directory: "/tmp/x" } as any,
-    } as any,
-  })
-  expect(
-    countCmd(recorded.slice(before), "clear-status opencode"),
-  ).toBe(1)
-})
-
-test("server.instance.disposed drops pending requests so the next session starts clean", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
-  })
-  await hooks.event!({
-    event: {
-      type: "server.instance.disposed",
-      properties: { directory: "/tmp/x" } as any,
-    } as any,
-  })
-  const before = recorded.length
-  // After dispose a fresh busy event must flip back to 'working' — proving
-  // the pending map was cleared (otherwise isWaitingForInput would suppress).
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "s2", status: { type: "busy" } },
-    } as any,
-  })
-  expect(
-    countCmd(recorded.slice(before), "set-status opencode working"),
-  ).toBe(1)
+  expect(findCall(calls, "status.clear")).toBeDefined()
 })
 
 test("global.disposed (v2 SDK) also clears the sidebar status", async () => {
-  const { hooks, recorded } = build({})
+  const { hooks, calls } = build({})
   await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo.ts" } as any,
-    } as any,
+    event: { type: "global.disposed", properties: {} } as any,
   })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "global.disposed",
-      properties: {} as any,
-    } as any,
-  })
-  expect(
-    countCmd(recorded.slice(before), "clear-status opencode"),
-  ).toBe(1)
+  expect(findCall(calls, "status.clear")).toBeDefined()
 })
 
 // ===========================================================================
-// Splits: gated by config + resolver
+// Subagent splits
 // ===========================================================================
 
+const SPLIT_OK: ScriptEntry = {
+  method: "surface.split",
+  ok: true,
+  result: { surface_id: "surf:new", workspace_id: "ws:1" },
+}
+
 test("splits do nothing when config.splits is false", async () => {
-  const { hooks, recorded } = build({
-    config: { splits: false },
-    resolverReturns: "http://localhost:1234",
-    shellScripts: [{ stdout: "OK surface:5 workspace:1" }],
+  const { hooks, calls } = build({
+    resolverReturns: "http://localhost:4096",
   })
   await hooks.event!({
     event: {
@@ -637,12 +325,12 @@ test("splits do nothing when config.splits is false", async () => {
       properties: { info: { id: "sub", parentID: "parent" } } as any,
     } as any,
   })
-  expect(findCmd(recorded, "new-split")).toBeUndefined()
+  expect(findCall(calls, "surface.split")).toBeUndefined()
 })
 
 test("splits do nothing when serverUrlResolver returns null", async () => {
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { success: "close" } },
+  const { hooks, calls } = build({
+    config: { splits: true },
     resolverReturns: null,
   })
   await hooks.event!({
@@ -651,167 +339,14 @@ test("splits do nothing when serverUrlResolver returns null", async () => {
       properties: { info: { id: "sub", parentID: "parent" } } as any,
     } as any,
   })
-  expect(findCmd(recorded, "new-split")).toBeUndefined()
+  expect(findCall(calls, "surface.split")).toBeUndefined()
 })
 
-test("first split (n=0) goes right from the original surface", async () => {
-  process.env.CMUX_SURFACE_ID = "surface:0"
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { success: "close" } },
-    resolverReturns: "http://localhost:4096",
-    shellScripts: [{ stdout: "OK surface:1 workspace:1" }],
-  })
-  await hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
-    } as any,
-  })
-  const cmd = findCmd(recorded, "new-split")
-  expect(cmd?.command).toContain("new-split right")
-  expect(cmd?.command).toContain("--surface surface:0")
-  // attach command was sent to the new surface
-  expect(findCmd(recorded, "opencode attach http://localhost:4096 --session sub-a")).toBeDefined()
-})
-
-test("session.deleted while split is PENDING cancels and does not orphan", async () => {
-  process.env.CMUX_SURFACE_ID = "surface:0"
-  // Scripted output is consumed only if new-split actually runs.
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { success: "close" } },
-    resolverReturns: "http://localhost:4096",
-    shellScripts: [{ stdout: "OK surface:99 workspace:1" }],
-  })
-  // Kick off the create, but immediately call session.deleted *synchronously*
-  // before awaiting the queued op. session.created reserves PENDING
-  // synchronously and only awaits the queue inside. So we issue both events
-  // back-to-back without awaiting the first.
-  const p = hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
-    } as any,
-  })
-  // session.deleted runs synchronously up to the removeAndClose call —
-  // because PENDING is set synchronously by the time `event` yields, the
-  // delete will land before the queued op proceeds. We schedule the delete
-  // on a microtask that runs after the synchronous reserve but before the
-  // queued op resumes.
-  await Promise.resolve()
-  await hooks.event!({
-    event: {
-      type: "session.deleted",
-      properties: { info: { id: "sub-a" } } as any,
-    } as any,
-  })
-  await p
-  // Critical: even if new-split did run (race), the surface must be closed,
-  // not orphaned. Either we see no new-split, or we see new-split followed
-  // by close-surface for surface:99.
-  const createdSurface = findCmd(recorded, "new-split")
-  if (createdSurface) {
-    expect(findCmd(recorded, "close-surface --surface surface:99")).toBeDefined()
-  } else {
-    // No surface was created at all — also a valid outcome.
-    expect(findCmd(recorded, "opencode attach")).toBeUndefined()
-  }
-})
-
-test("session.deleted during URL resolution cancels split before new-split runs", async () => {
-  process.env.CMUX_SURFACE_ID = "surface:0"
-  // A controllable resolver: blocks on `gate` until we choose to resolve.
-  let releaseResolver!: (value: string | null) => void
-  const gate = new Promise<string | null>((resolve) => {
-    releaseResolver = resolve
-  })
-  const { hooks, recorded } = build({
-    config: { splits: true },
-    serverUrlResolver: () => gate,
-    // No shell scripts — new-split must not run.
-  })
-
-  // 1. session.created starts; reservation lands synchronously, then it
-  //    awaits the resolver.
-  const created = hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
-    } as any,
-  })
-  // Yield once so session.created reaches its `await resolveServerUrl()`.
-  await Promise.resolve()
-
-  // 2. session.deleted fires while URL resolution is still pending. The
-  //    fix guarantees the reservation is already in activeSplits, so this
-  //    cancels the queued split.
-  await hooks.event!({
-    event: {
-      type: "session.deleted",
-      properties: { info: { id: "sub-a" } } as any,
-    } as any,
-  })
-
-  // 3. Now release the resolver. The post-await guard must see the
-  //    reservation is gone and bail.
-  releaseResolver("http://localhost:4096")
-  await created
-
-  // No new-split. No attach. No orphan.
-  expect(findCmd(recorded, "new-split")).toBeUndefined()
-  expect(findCmd(recorded, "opencode attach")).toBeUndefined()
-})
-
-test("removeAndClose clears rowFrontier so later splits do not target a dead surface", async () => {
-  process.env.CMUX_SURFACE_ID = "surface:0"
-  const { hooks, recorded } = build({
-    config: { splits: true, splitClose: { success: "close" } },
-    resolverReturns: "http://localhost:4096",
-    sessions: {
-      "sub-a": { title: "A", parentID: "parent" },
-      "sub-b": { title: "B", parentID: "parent" },
-    },
-    shellScripts: [
-      // first new-split (sub-a) returns surface:1
-      { stdout: "OK surface:1 workspace:1" },
-      // second new-split (sub-b) — must not target surface:1 (already closed)
-      { stdout: "OK surface:2 workspace:1" },
-    ],
-  })
-  // Create sub-a → surface:1 lands in rowFrontier[0].
-  await hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub-a", parentID: "parent" } } as any,
-    } as any,
-  })
-  // Close sub-a via subagent idle (the established subagent-finish path).
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "sub-a", status: { type: "idle" } },
-    } as any,
-  })
-  // Create sub-b → without the fix this would target surface:1 (dead).
-  // With the fix, agentCount is back to 0 (activeSplits is empty after
-  // removeAndClose hit zero) so it targets the original surface again.
-  await hooks.event!({
-    event: {
-      type: "session.created",
-      properties: { info: { id: "sub-b", parentID: "parent" } } as any,
-    } as any,
-  })
-  const subB = recorded.find((r) =>
-    r.command.includes("new-split") && r.command.includes("--surface surface:0"),
-  )
-  expect(subB).toBeDefined()
-})
-
-test("session.deleted sends Ctrl+C twice before closing the split", async () => {
-  delete process.env.CMUX_SURFACE_ID
-  const { hooks, recorded } = build({
+test("first subagent split (n=0) goes right anchored on the original surface", async () => {
+  const { hooks, calls } = build({
     config: { splits: true },
     resolverReturns: "http://localhost:4096",
-    shellScripts: [{ stdout: "OK surface:7 workspace:1" }],
+    scripts: [SPLIT_OK],
   })
   await hooks.event!({
     event: {
@@ -819,35 +354,20 @@ test("session.deleted sends Ctrl+C twice before closing the split", async () => 
       properties: { info: { id: "sub", parentID: "parent" } } as any,
     } as any,
   })
-  await hooks.event!({
-    event: {
-      type: "session.deleted",
-      properties: { info: { id: "sub" } } as any,
-    } as any,
-  })
-  const firstCtrlC = recorded.findIndex((r) =>
-    r.command.includes("send-key --surface surface:7 C-c"),
-  )
-  const secondCtrlC = recorded.findIndex(
-    (r, idx) => idx > firstCtrlC && r.command.includes("send-key --surface surface:7 C-c"),
-  )
-  const close = recorded.findIndex((r) =>
-    r.command.includes("close-surface --surface surface:7"),
-  )
-  expect(firstCtrlC).toBeGreaterThanOrEqual(0)
-  expect(secondCtrlC).toBeGreaterThan(firstCtrlC)
-  expect(close).toBeGreaterThan(secondCtrlC)
+  const split = findCall(calls, "surface.split")
+  expect(split?.params.direction).toBe("right")
+  expect(split?.params.surface_id).toBe("test-surface")
 })
 
-test("session.deleted always closes even when splitClose keeps both outcomes", async () => {
+test("split with no anchor surface omits surface_id (cmux uses focused)", async () => {
+  // createCmuxPlugin reads CMUX_SURFACE_ID at factory invocation time, so
+  // mutating the env right before build() is enough — no module reimport
+  // needed.
   delete process.env.CMUX_SURFACE_ID
-  const { hooks, recorded } = build({
-    config: {
-      splits: true,
-      splitClose: { success: "keep", error: "keep" },
-    },
+  const { hooks, calls } = build({
+    config: { splits: true },
     resolverReturns: "http://localhost:4096",
-    shellScripts: [{ stdout: "OK surface:8 workspace:1" }],
+    scripts: [SPLIT_OK],
   })
   await hooks.event!({
     event: {
@@ -855,29 +375,60 @@ test("session.deleted always closes even when splitClose keeps both outcomes", a
       properties: { info: { id: "sub", parentID: "parent" } } as any,
     } as any,
   })
+  const split = findCall(calls, "surface.split")
+  expect(split?.params.surface_id).toBeUndefined()
+})
+
+test("session.deleted while split is PENDING cancels before new-split runs", async () => {
+  let releaseResolver!: () => void
+  const resolverBlocker = new Promise<void>((res) => {
+    releaseResolver = res
+  })
+  const { hooks, calls } = build({
+    config: { splits: true },
+    scripts: [SPLIT_OK], // Should never be consumed.
+    serverUrlResolver: async () => {
+      await resolverBlocker
+      return "http://localhost:4096"
+    },
+  })
+  const createdPromise = hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  // Yield microtasks so the reservation lands before deletion.
+  await Promise.resolve()
   await hooks.event!({
     event: {
       type: "session.deleted",
       properties: { info: { id: "sub" } } as any,
     } as any,
   })
-  expect(findCmd(recorded, "close-surface --surface surface:8")).toBeDefined()
+  releaseResolver()
+  await createdPromise
+  // surface.split should never have fired — the cancellation bailed first.
+  expect(findCall(calls, "surface.split")).toBeUndefined()
 })
 
-test("failed close-surface emits a warning log with the cmux error", async () => {
-  delete process.env.CMUX_SURFACE_ID
-  const { hooks, recorded } = build({
+test("subagent idle closes when splitClose.success is set to close", async () => {
+  const { hooks, calls } = build({
     config: { splits: true, splitClose: { success: "close" } },
     resolverReturns: "http://localhost:4096",
     sessions: { sub: { title: "Subagent", parentID: "parent" } },
-    shellScripts: [
-      { stdout: "OK surface:9 workspace:1" },
-      {},
-      {},
-      {},
-      {},
-      {},
-      { exitCode: 1, stderr: "surface is busy" },
+    scripts: [
+      SPLIT_OK,
+      // sendToSurface, sendKeyToSurface — accept defaults
+      { method: "surface.send_text" },
+      { method: "surface.send_key" },
+      { method: "surface.focus" }, // re-focus original
+      // session.status:idle path: isSurfaceAlive returns truthy
+      { method: "surface.health", ok: true, result: { id: "surf:new" } },
+      // Two C-c sends + close
+      { method: "surface.send_key" },
+      { method: "surface.send_key" },
+      { method: "surface.close", ok: true },
     ],
   })
   await hooks.event!({
@@ -892,159 +443,247 @@ test("failed close-surface emits a warning log with the cmux error", async () =>
       properties: { sessionID: "sub", status: { type: "idle" } },
     } as any,
   })
-  const warningLog = findCmd(recorded, "close-surface failed for surface:9")
-  expect(warningLog).toBeDefined()
-  expect(warningLog?.command).toContain("--level warning")
-  expect(warningLog?.command).toContain("--source opencode-cmux")
+  expect(findCall(calls, "surface.close")).toBeDefined()
+})
+
+test("subagent idle keeps split and renames tab when splitClose.success is keep", async () => {
+  const { hooks, calls } = build({
+    config: { splits: true, splitClose: { success: "keep" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    scripts: [SPLIT_OK],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  const rename = findCall(calls, "tab.action")
+  expect(rename?.params.title).toBe("✓ Subagent")
+  expect(findCall(calls, "surface.close")).toBeUndefined()
+})
+
+test("subagent idle skips C-c sequence when surface.health says surface is dead", async () => {
+  const { hooks, calls } = build({
+    config: { splits: true, splitClose: { success: "close" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    scripts: [
+      SPLIT_OK,
+      { method: "surface.send_text" }, // attach cmd
+      { method: "surface.send_key" }, // enter
+      { method: "surface.focus" },
+      // surface.health returns no match → isSurfaceAlive=false → no C-c, no close
+      { method: "surface.health", ok: true, result: { surfaces: [] } },
+    ],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  const before = calls.length
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "sub", status: { type: "idle" } },
+    } as any,
+  })
+  const afterCalls = calls.slice(before)
+  // Should NOT have sent send_key (C-c) or surface.close after the health check.
+  expect(afterCalls.some((c) => c.method === "surface.send_key")).toBe(false)
+  expect(afterCalls.some((c) => c.method === "surface.close")).toBe(false)
+  // But surface.health was called.
+  expect(afterCalls.some((c) => c.method === "surface.health")).toBe(true)
+})
+
+test("session.error keeps subagent split and renames tab with ✗ when keep mode", async () => {
+  const { hooks, calls } = build({
+    config: { splits: true, splitClose: { error: "keep" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    scripts: [SPLIT_OK],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.error",
+      properties: { sessionID: "sub" } as any,
+    } as any,
+  })
+  const rename = findCall(calls, "tab.action")
+  expect(rename?.params.title).toBe("✗ Subagent")
 })
 
 // ===========================================================================
-// clearLog on resume transitions
+// Workspace rename
 // ===========================================================================
 
-test("session.status busy clears the stale log line before flipping the pill", async () => {
-  const { hooks, recorded } = build({})
+test("renameWorkspace=false never calls workspace.rename", async () => {
+  const { hooks, calls } = build({
+    config: { renameWorkspace: false },
+    sessions: { s1: { title: "primary" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1" } } as any,
+    } as any,
+  })
+  expect(findCall(calls, "workspace.rename")).toBeUndefined()
+})
+
+test("renameWorkspace=true renames on primary session.created", async () => {
+  const { hooks, calls } = build({
+    config: { renameWorkspace: true },
+    sessions: { s1: { title: "branch-name" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1" } } as any,
+    } as any,
+  })
+  const rename = findCall(calls, "workspace.rename")
+  expect(rename?.params.title).toBe("branch-name")
+})
+
+test("renameWorkspace=true skips subagent session.created", async () => {
+  const { hooks, calls } = build({
+    config: { renameWorkspace: true },
+    sessions: { sub: { title: "should not be used", parentID: "parent" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  expect(findCall(calls, "workspace.rename")).toBeUndefined()
+})
+
+test("renameWorkspace dedupes when the resolved title has not changed", async () => {
+  const { hooks, calls } = build({
+    config: { renameWorkspace: true },
+    sessions: { s1: { title: "same" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "s1" } } as any,
+    } as any,
+  })
+  expect(countCalls(calls, "workspace.rename")).toBe(1)
+})
+
+test("renameWorkspace re-renames when the session title actually changes", async () => {
+  const sessions = { s1: { title: "first" } } as Record<
+    string,
+    { title: string; parentID?: string }
+  >
+  const { hooks, calls } = build({
+    config: { renameWorkspace: true },
+    sessions,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "s1" } } as any,
+    } as any,
+  })
+  // Mutate the session title and re-trigger.
+  sessions.s1.title = "second"
+  await hooks.event!({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "s1" } } as any,
+    } as any,
+  })
+  const renames = calls.filter((c) => c.method === "workspace.rename")
+  expect(renames).toHaveLength(2)
+  expect(renames[0]?.params.title).toBe("first")
+  expect(renames[1]?.params.title).toBe("second")
+})
+
+test("session.updated for a subagent does not rename the workspace", async () => {
+  const { hooks, calls } = build({
+    config: { renameWorkspace: true },
+    sessions: { sub: { title: "x", parentID: "parent" } },
+  })
+  await hooks.event!({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  expect(findCall(calls, "workspace.rename")).toBeUndefined()
+})
+
+// ===========================================================================
+// Resumption flow (idle → busy)
+// ===========================================================================
+
+test("session.status:busy dismisses tab-scoped notifications before flipping the pill", async () => {
+  const { hooks, calls } = build({})
   await hooks.event!({
     event: {
       type: "session.status",
       properties: { sessionID: "s1", status: { type: "busy" } },
     } as any,
   })
-  const clearIdx = recorded.findIndex((r) => r.command.includes("cmux clear-log"))
-  const workingIdx = recorded.findIndex((r) =>
-    r.command.includes("set-status opencode working"),
-  )
-  expect(clearIdx).toBeGreaterThanOrEqual(0)
-  expect(workingIdx).toBeGreaterThan(clearIdx)
+  const dismiss = findCall(calls, "notification.mark_read")
+  expect(dismiss?.params.tab_id).toBe("test-tab")
+  expect(findCall(calls, "status.set")?.params.text).toBe("working")
 })
 
-test("session.status busy also marks queued notifications read so 'Done:' lines clear", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "s1", status: { type: "busy" } },
-    } as any,
-  })
-  const markIdx = recorded.findIndex((r) =>
-    r.command.includes("mark-notification-read --workspace"),
-  )
-  const workingIdx = recorded.findIndex((r) =>
-    r.command.includes("set-status opencode working"),
-  )
-  expect(markIdx).toBeGreaterThanOrEqual(0)
-  expect(workingIdx).toBeGreaterThan(markIdx)
-})
+// ===========================================================================
+// SDK client fallback
+// ===========================================================================
 
-test("session.status busy does not clear-log when waiting for input", async () => {
-  const { hooks, recorded } = build({})
-  // Seed a pending permission so isWaitingForInput() is true.
+test("fetchSession falls back to raw client.get when namespaced session.get is missing", async () => {
+  // Build a client that exposes only the legacy `_client.get` shape.
+  const rawClient = {
+    async get({ path }: { path: { sessionID: string } }) {
+      return { data: { id: path.sessionID, title: "from-raw", parentID: undefined } }
+    },
+  }
+  const legacy = {
+    _client: rawClient,
+    // No `session.get` at the top level — forces fallback.
+  } as any
+  const { rpc, calls } = makeFakeRpc()
+  const hooks = createCmuxPlugin({
+    client: legacy,
+    rpc,
+    config: { ...DEFAULT_CONFIG, renameWorkspace: true },
+    serverUrlResolver: async () => null,
+  }) as Required<Hooks>
   await hooks.event!({
     event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo" } as any,
+      type: "session.created",
+      properties: { info: { id: "s1" } } as any,
     } as any,
   })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "session.status",
-      properties: { sessionID: "s1", status: { type: "busy" } },
-    } as any,
-  })
-  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(0)
-})
-
-test("permission.replied clears the stale log when no other requests pending", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "Edit foo" } as any,
-    } as any,
-  })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "permission.replied",
-      properties: { id: "p1", sessionID: "s1" } as any,
-    } as any,
-  })
-  const after = recorded.slice(before)
-  const clearIdx = after.findIndex((r) => r.command.includes("cmux clear-log"))
-  const workingIdx = after.findIndex((r) =>
-    r.command.includes("set-status opencode working"),
-  )
-  expect(clearIdx).toBeGreaterThanOrEqual(0)
-  expect(workingIdx).toBeGreaterThan(clearIdx)
-})
-
-test("permission.replied does not clear-log when another permission is still pending", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p1", sessionID: "s1", title: "First" } as any,
-    } as any,
-  })
-  await hooks.event!({
-    event: {
-      type: "permission.updated",
-      properties: { id: "p2", sessionID: "s1", title: "Second" } as any,
-    } as any,
-  })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "permission.replied",
-      properties: { id: "p1", sessionID: "s1" } as any,
-    } as any,
-  })
-  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(0)
-})
-
-test("question.replied clears the stale 'Question:' log line", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "question.asked",
-      properties: {
-        id: "q1",
-        sessionID: "s1",
-        questions: [{ header: "Pick one" }],
-      } as any,
-    } as any,
-  })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "question.replied",
-      properties: { id: "q1", sessionID: "s1" } as any,
-    } as any,
-  })
-  const after = recorded.slice(before)
-  expect(after.some((r) => r.command.includes("cmux clear-log"))).toBe(true)
-  expect(after.some((r) => r.command.includes("set-status opencode working"))).toBe(true)
-})
-
-test("question.rejected also clears the stale log line", async () => {
-  const { hooks, recorded } = build({})
-  await hooks.event!({
-    event: {
-      type: "question.asked",
-      properties: {
-        id: "q1",
-        sessionID: "s1",
-        questions: [{ header: "Pick one" }],
-      } as any,
-    } as any,
-  })
-  const before = recorded.length
-  await hooks.event!({
-    event: {
-      type: "question.rejected",
-      properties: { id: "q1", sessionID: "s1" } as any,
-    } as any,
-  })
-  expect(countCmd(recorded.slice(before), "cmux clear-log")).toBe(1)
+  // workspace.rename should have been called with the title returned by the
+  // legacy shape, proving fallback works.
+  expect(findCall(calls, "workspace.rename")?.params.title).toBe("from-raw")
 })

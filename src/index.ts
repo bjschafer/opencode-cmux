@@ -1,202 +1,89 @@
 import type { Hooks, Plugin, PluginInput } from "@opencode-ai/plugin"
-import type { Event, Permission } from "@opencode-ai/sdk"
-import { readFileSync } from "node:fs"
+import type { Event } from "@opencode-ai/sdk"
+import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import {
-  notify,
-  setStatus,
-  clearStatus,
-  log,
-  clearLog,
-  markWorkspaceNotificationsRead,
-  createSplit,
   closeSurface,
+  createSplit,
+  clearStatus,
+  dismissReadNotifications,
   focusSurface,
-  sendToSurface,
-  sendKeyToSurface,
+  isInCmux,
+  isSurfaceAlive,
+  log,
+  notify,
   renameTab,
+  renameWorkspace,
+  sendKeyToSurface,
+  sendToSurface,
+  setStatus,
   type SplitDirection,
+  type SurfaceInfo,
+  listeningPort,
 } from "./cmux.js"
+import { createRpcClient, type RpcClient } from "./socket.js"
 
-export const LSOF_LISTEN_RE = /:(\d+)\s+\(LISTEN\)/
-
-// How long to remember a failed server-url probe before re-probing.
-// Positive results (a real URL) are cached forever — the port a process
-// listens on does not change. Negative results expire so a server started
-// after plugin init (e.g. lazy --port binding) is eventually discovered.
-const SERVER_URL_NEGATIVE_TTL_MS = 30_000
-
-// Max time to wait for the lsof probe before giving up and treating the
-// probe as "no server found". The previous execSync used a 3s timeout;
-// preserving it here keeps a stuck/hung lsof from blocking session.created
-// indefinitely. Result is cached as a negative entry on timeout so we don't
-// re-probe immediately under a burst of events.
-const SERVER_URL_PROBE_TIMEOUT_DEFAULT_MS = 3_000
-function serverUrlProbeTimeoutMs(): number {
-  // Allow tests to shrink the timeout so they don't wait full wall-clock
-  // seconds. Read at call time so a test can set the env after import.
-  const override = Number(process.env.CMUX_PLUGIN_PROBE_TIMEOUT_MS)
-  return Number.isFinite(override) && override > 0
-    ? override
-    : SERVER_URL_PROBE_TIMEOUT_DEFAULT_MS
-}
-
-// Max length for a permission notification subtitle. Notification UIs
-// (macOS, Linux libnotify) truncate aggressively past ~150 chars, so we
-// trim earlier and add an ellipsis to keep the prefix readable.
-export const PERMISSION_SUBTITLE_MAX = 120
-
-/**
- * Build a human-readable subtitle for a permission notification.
- *
- * The shape of `permission.asked` / `permission.updated` event properties
- * has shifted across opencode versions:
- *   - older tools set `title` to something descriptive
- *   - the modern shell tool calls `ctx.ask({ permission: "bash", patterns, always, metadata: {} })`
- *     and never sets `title`, so the previous `title ?? permission ?? "command"`
- *     fallback surfaced the bare string "bash" in notifications.
- *
- * Preference order:
- *   1. `title` if it's a non-empty string
- *   2. first entry of `patterns` (the actual command for shell, e.g. "ls -la")
- *   3. `permission` annotated with a hint from `metadata` when present
- *      (e.g. external_directory has the target path in metadata)
- *   4. bare `permission`
- *   5. "command" as a last resort
- */
-export function permissionSubtitle(props: unknown): string {
-  const p = (props ?? {}) as Record<string, unknown>
-
-  const title = p.title
-  if (typeof title === "string" && title.trim() !== "") {
-    return truncateSubtitle(title.trim())
-  }
-
-  const patterns = p.patterns
-  if (Array.isArray(patterns)) {
-    for (const item of patterns) {
-      if (typeof item === "string" && item.trim() !== "") {
-        return truncateSubtitle(item.trim())
-      }
-    }
-  }
-  // The SDK type uses singular `pattern`, which may be a string or string[].
-  // Support both so we don't drop information across version skews.
-  const pattern = p.pattern
-  if (typeof pattern === "string" && pattern.trim() !== "") {
-    return truncateSubtitle(pattern.trim())
-  }
-  if (Array.isArray(pattern)) {
-    for (const item of pattern) {
-      if (typeof item === "string" && item.trim() !== "") {
-        return truncateSubtitle(item.trim())
-      }
-    }
-  }
-
-  const permission = typeof p.permission === "string" ? p.permission : undefined
-
-  const metadata = p.metadata
-  if (permission && metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
-    const hint = firstStringValue(metadata as Record<string, unknown>)
-    if (hint) return truncateSubtitle(`${permission}: ${hint}`)
-  }
-
-  if (permission && permission.trim() !== "") return truncateSubtitle(permission)
-  return "command"
-}
-
-function truncateSubtitle(text: string): string {
-  // Use Array.from to split by Unicode code point so a surrogate pair (emoji,
-  // astral characters) cannot be cleaved in half at the boundary, which would
-  // produce a malformed string. PERMISSION_SUBTITLE_MAX is interpreted as a
-  // code-point budget; for ASCII it matches the previous .length semantics.
-  const chars = Array.from(text)
-  if (chars.length <= PERMISSION_SUBTITLE_MAX) return text
-  return chars.slice(0, PERMISSION_SUBTITLE_MAX - 1).join("") + "…"
-}
-
-function firstStringValue(obj: Record<string, unknown>): string | undefined {
-  for (const v of Object.values(obj)) {
-    if (typeof v === "string" && v.trim() !== "") return v.trim()
-    if (Array.isArray(v)) {
-      for (const item of v) {
-        if (typeof item === "string" && item.trim() !== "") return item.trim()
-      }
-    }
-  }
-  return undefined
-}
-
-// Event router type.
+// =======================================================================
+// Architecture note
 //
-// The SDK's `Event` union covers all production events. We also accept a few
-// shapes that are not (yet) in the SDK union — historically the plugin has
-// handled "permission.asked" (pre-SDK-typed name for what is now
-// "permission.updated") and "question.*" events that may come from out-of-band
-// code paths. Keep these as a small local extension so the event router can
-// narrow off the discriminant without dropping back to `any`.
-type SpeculativeEvent =
-  | { type: "permission.asked"; properties: Permission }
-  | {
-      type: "question.asked"
-      properties: {
-        sessionID?: string
-        id?: string
-        requestID?: string
-        questions?: Array<{ header?: string }>
-      }
-    }
-  | {
-      type: "question.replied" | "question.rejected"
-      properties: { sessionID?: string; id?: string; requestID?: string }
-    }
-  // Forward-compat: v2 of the SDK emits "global.disposed" on full opencode
-  // shutdown. The v1 Event union does not include it, so declare it here so
-  // we can react to it today and drop this branch once we bump to v2.
-  | { type: "global.disposed"; properties: Record<string, unknown> }
-type RoutedEvent = Event | SpeculativeEvent
+// This plugin is one half of a two-plugin pairing with cmux's bundled
+// session+feed plugins, installed via `cmux hooks opencode install`:
+//
+//   - cmux-session.js  : restores opencode sessions across cmux restarts
+//   - cmux-feed.js     : routes permission/question requests to cmux's
+//                        right-sidebar Feed for inline approvals
+//
+// We deliberately do NOT handle permission.* or question.* events here —
+// cmux-feed.js provides a strictly better UX (inline approval cards) than
+// our previous "fire a notification, hope the user switches to terminal"
+// approach. If cmux-feed.js is not installed, the user falls back to
+// opencode's in-TUI prompts; we just don't double-notify.
+//
+// What we own:
+//   - Sidebar status pill (working / idle / error)
+//   - Workspace title rename to track session title
+//   - Desktop notifications for primary-session done/error
+//   - Subagent splits (opt-in, requires --port)
+//   - Subagent tab labels (✓ / ✗ on finish)
+//
+// What cmux native plugins own:
+//   - permission.asked / permission.replied → Feed
+//   - question.asked / question.replied → Feed
+//   - session-restore metadata
+// =======================================================================
 
-// Sentinel sessionID stored when a pending request's sessionID cannot be
-// determined from the runtime payload. session.error uses this value to
-// fall back to the historical "clear everything for an unknown session"
-// behavior so we never strand a pending entry that we can't otherwise scope.
-const UNKNOWN_SESSION_ID = "__unknown__"
+// =========================================================================
+// Plugin config (loaded from XDG path)
+// =========================================================================
 
-function getSessionID(source: unknown): string {
-  if (source && typeof source === "object") {
-    const sid = (source as Record<string, unknown>).sessionID
-    if (typeof sid === "string" && sid.trim() !== "") return sid.trim()
-  }
-  return UNKNOWN_SESSION_ID
-}
+export type SplitCloseMode = "close" | "keep"
 
 export type PluginConfig = {
   splits: boolean
   notifications: {
     done: boolean
-    permission: boolean
-    question: boolean
     error: boolean
   }
   splitClose: {
     success: SplitCloseMode
     error: SplitCloseMode
   }
+  /**
+   * When true, rename the cmux workspace to the primary session title.
+   * Subagent sessions are ignored — they use renameTab instead.
+   */
+  renameWorkspace: boolean
 }
-
-export type SplitCloseMode = "close" | "keep"
 
 const DEFAULT_CONFIG: PluginConfig = {
   splits: false,
-  notifications: { done: true, permission: true, question: true, error: true },
+  notifications: { done: true, error: true },
   splitClose: { success: "keep", error: "close" },
+  renameWorkspace: true,
 }
 
 function defaultConfigPath(): string {
-  // Respect XDG_CONFIG_HOME, fall back to ~/.config per the XDG Base
-  // Directory Specification (https://specifications.freedesktop.org/basedir-spec/).
   const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
   return join(configDir, "opencode", "opencode-cmux.json")
 }
@@ -204,20 +91,16 @@ function defaultConfigPath(): string {
 /**
  * Load and validate the plugin config from disk.
  *
- * - Returns DEFAULT_CONFIG when the file is missing (ENOENT, expected case).
- * - Warns to stderr and returns DEFAULT_CONFIG on any other failure
- *   (permissions, malformed JSON, etc.) so the user is not left wondering
- *   why a setting was ignored.
+ * - Returns DEFAULT_CONFIG when the file is missing (ENOENT — expected case).
+ * - Warns to stderr on parse/permission failures and returns defaults.
  * - Invalid field types are logged and the corresponding default kept.
- *
- * Exported so the plugin factory can call it directly and tests can supply
- * a fixture path.
  */
 export function loadConfig(configPath: string = defaultConfigPath()): PluginConfig {
   const result: PluginConfig = {
     splits: DEFAULT_CONFIG.splits,
     notifications: { ...DEFAULT_CONFIG.notifications },
     splitClose: { ...DEFAULT_CONFIG.splitClose },
+    renameWorkspace: DEFAULT_CONFIG.renameWorkspace,
   }
 
   let raw: string
@@ -251,14 +134,21 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
   const config = parsed as Record<string, unknown>
 
   if (config.splits !== undefined) {
-    if (config.splits === true || config.splits === false) {
+    if (typeof config.splits === "boolean") {
       result.splits = config.splits
     } else {
-      // Match the per-key warnings used for config.notifications so a user
-      // who types "splits": "yes" or "splits": 1 sees why their setting was
-      // ignored. The default (false) is preserved.
       console.warn(
         `[opencode-cmux] config.splits ignored: expected boolean, got ${typeof config.splits}`,
+      )
+    }
+  }
+
+  if (config.renameWorkspace !== undefined) {
+    if (typeof config.renameWorkspace === "boolean") {
+      result.renameWorkspace = config.renameWorkspace
+    } else {
+      console.warn(
+        `[opencode-cmux] config.renameWorkspace ignored: expected boolean, got ${typeof config.renameWorkspace}`,
       )
     }
   }
@@ -270,11 +160,10 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
       !Array.isArray(config.notifications)
     ) {
       const n = config.notifications as Record<string, unknown>
-      for (const key of ["done", "permission", "question", "error"] as const) {
+      for (const key of ["done", "error"] as const) {
         const v = n[key]
         if (v === undefined) continue
-        if (v === false) result.notifications[key] = false
-        else if (v === true) result.notifications[key] = true
+        if (typeof v === "boolean") result.notifications[key] = v
         else {
           console.warn(
             `[opencode-cmux] config.notifications.${key} ignored: expected boolean, got ${typeof v}`,
@@ -304,7 +193,7 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
         if (v === "close" || v === "keep") result.splitClose[key] = v
         else {
           console.warn(
-            `[opencode-cmux] config.splitClose.${key} ignored: expected \"close\" | \"keep\", got ${typeof v}`,
+            `[opencode-cmux] config.splitClose.${key} ignored: expected "close" | "keep", got ${typeof v}`,
           )
         }
       }
@@ -321,37 +210,32 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
   return result
 }
 
+// =========================================================================
+// Server-URL resolver (replaces lsof)
+// =========================================================================
+
 type ServerUrlResolver = () => Promise<string | null>
 
+// How long to remember a failed probe before re-checking. Positive results
+// are cached forever (the port doesn't change once bound). Negative results
+// expire so a server started after plugin init is eventually discovered.
+const SERVER_URL_NEGATIVE_TTL_MS = 30_000
+
 /**
- * Build the default server-url resolver that probes lsof for the listening
- * port and caches the result. Exported so the factory can wire it by
- * default and tests can replace it with a stub.
+ * Build the default server-url resolver. Asks cmux for the workspace's
+ * listening ports via the V2 socket; cmux's port scanner is the authoritative
+ * source. Falls back to OPENCODE_SERVER_URL when set (forward compat with
+ * anomalyco/opencode#9099) and returns null when cmux reports no ports.
  *
- * - Positive results are cached forever (a process's port does not change).
- * - Negative results expire after SERVER_URL_NEGATIVE_TTL_MS so a server
- *   started after plugin init is eventually picked up.
+ * Exported so the factory can wire it by default and tests can stub it.
  */
-export function createDefaultServerUrlResolver(
-  $: PluginInput["$"],
-): ServerUrlResolver {
-  // Discover the actual server URL for `opencode attach`.
-  //
-  // The TUI does not start an HTTP server unless --port is passed.
-  // Neither the serverUrl plugin input nor the SDK client baseUrl are
-  // reliable — both report http://localhost:4096 regardless of the
-  // actual bound port (the SDK uses in-process fetch, not HTTP).
-  //
-  // We use lsof to find the TCP port this process is actually listening on.
-  // Returns null when no HTTP server is running (splits are skipped).
-  // See: https://github.com/anomalyco/opencode/issues/9099
+export function createDefaultServerUrlResolver(rpc: RpcClient): ServerUrlResolver {
   let cache: { value: string | null; probedAt: number } | undefined
-  // In-flight probe. Concurrent callers (e.g. a burst of session.created
-  // events) all await the same promise so we only spawn one lsof at a time.
   let inflight: Promise<string | null> | undefined
 
   async function probe(): Promise<string | null> {
-    // 1. Env var (future-proof for when anomalyco/opencode#9099 lands)
+    // 1. Explicit env override wins. Useful for opencode running outside cmux
+    //    or for testing against a known port.
     if (process.env.OPENCODE_SERVER_URL) {
       try {
         const parsed = new URL(process.env.OPENCODE_SERVER_URL)
@@ -362,47 +246,19 @@ export function createDefaultServerUrlResolver(
       } catch {}
     }
 
-    // 2. Find the TCP port this process is listening on via lsof.
-    //    Use -a to AND the -p and -iTCP filters (macOS lsof ORs by default).
-    //    Run via the async Bun shell so a slow/hanging lsof does not block
-    //    the OpenCode event loop. Race against a timeout so a wedged lsof
-    //    (slow filesystem, exotic OS state) cannot stall session.created.
-    let timeoutId: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<null>((resolve) => {
-      timeoutId = setTimeout(() => resolve(null), serverUrlProbeTimeoutMs())
-    })
-    const lsof = (async () => {
-      try {
-        const result = await $`lsof -nP -a -p ${process.pid} -iTCP -sTCP:LISTEN`
-          .quiet()
-          .nothrow()
-        const out = result.stdout?.toString() ?? ""
-        for (const line of out.split("\n")) {
-          const match = line.match(LSOF_LISTEN_RE)
-          if (match) return `http://localhost:${match[1]}`
-        }
-      } catch {}
-      return null
-    })()
-    try {
-      return await Promise.race([lsof, timeout])
-    } finally {
-      if (timeoutId !== undefined) clearTimeout(timeoutId)
-    }
+    // 2. Ask cmux. workspace.current.listening_ports is populated by the
+    //    cmux port scanner and indexes the workspace this opencode is in.
+    const port = await listeningPort(rpc)
+    if (port) return `http://localhost:${port}`
+    return null
   }
 
   return async () => {
     if (cache) {
       if (cache.value !== null) return cache.value
       if (Date.now() - cache.probedAt < SERVER_URL_NEGATIVE_TTL_MS) return null
-      // Negative cache expired — fall through and re-probe.
     }
-
-    // Collapse concurrent probes into a single in-flight call. Without this,
-    // a burst of session.created events would each spawn its own lsof before
-    // the first one populated the cache.
     if (inflight) return inflight
-
     inflight = probe().then(
       (value) => {
         cache = { value, probedAt: Date.now() }
@@ -410,8 +266,6 @@ export function createDefaultServerUrlResolver(
         return value
       },
       (err) => {
-        // Defensive — probe() already swallows its own errors, but make sure
-        // an unexpected rejection still clears inflight and caches a miss.
         cache = { value: null, probedAt: Date.now() }
         inflight = undefined
         throw err
@@ -421,58 +275,128 @@ export function createDefaultServerUrlResolver(
   }
 }
 
+// =========================================================================
+// SDK client wrappers with multi-strategy fallback
+// =========================================================================
+
+/**
+ * The opencode SDK has churned through several shapes for the same operations
+ * (raw client, namespaced helpers, legacy long-named methods). The cmux native
+ * cmux-feed.js plugin uses a cascade pattern that tries the documented shape
+ * first and falls back through older shapes — we adopt the same approach so a
+ * minor SDK bump doesn't break us.
+ */
+
+/** Fetch session metadata (title, parentID). Returns null on any failure. */
+async function fetchSession(
+  client: PluginInput["client"],
+  sessionID: string,
+): Promise<{ title: string; parentID?: string } | null> {
+  // Strategy 1: namespaced client.session.get (current SDK shape).
+  try {
+    const c = client as any
+    if (c?.session?.get) {
+      const result = await c.session.get({ path: { id: sessionID } })
+      if (result?.data) {
+        return { title: result.data.title, parentID: result.data.parentID }
+      }
+    }
+  } catch {}
+
+  // Strategy 2: raw client.get / postSessionIdGet style — older SDKs exposed
+  // a flat `client._client.get` with options. Mirrors cmux-feed.js's pattern.
+  try {
+    const raw = (client as any)?._client ?? (client as any)?.client
+    if (raw?.get) {
+      const result = await raw.get({
+        url: "/session/{sessionID}",
+        path: { sessionID },
+      })
+      const data = result?.data ?? result
+      if (data && typeof data === "object") {
+        return {
+          title: typeof data.title === "string" ? data.title : sessionID,
+          parentID: typeof data.parentID === "string" ? data.parentID : undefined,
+        }
+      }
+    }
+  } catch {}
+
+  return null
+}
+
+// =========================================================================
+// Event router
+// =========================================================================
+
+// The SDK Event union covers production events. We additionally accept a few
+// shapes that pre-date the SDK type or only fire via out-of-band code paths.
+type SpeculativeEvent =
+  // v2 SDK introduced global.disposed; v1 only has server.instance.disposed.
+  | { type: "global.disposed"; properties: Record<string, unknown> }
+type RoutedEvent = Event | SpeculativeEvent
+
+// =========================================================================
+// Plugin factory
+// =========================================================================
+
 export type CreateCmuxPluginDeps = {
   client: PluginInput["client"]
-  $: PluginInput["$"]
   /** Override the parsed config. Defaults to loading from XDG path. */
   config?: PluginConfig
-  /** Override server-url discovery. Defaults to an lsof-based probe. */
+  /** Override server-url discovery. */
   serverUrlResolver?: ServerUrlResolver
+  /** Override the RPC client. Defaults to a socket-backed client. */
+  rpc?: RpcClient
 }
 
 /**
  * Build the cmux plugin Hooks object. Exported with Medium DI so tests can
- * inject a fake shell, fake client, in-memory config, and a stub resolver
- * without touching the filesystem or spawning lsof.
- *
- * The default `plugin` export wires real dependencies (filesystem config +
- * lsof resolver) — production behavior is unchanged.
+ * inject a fake RPC client, fake opencode client, and an in-memory config.
  */
 export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
-  const { client, $ } = deps
+  const { client } = deps
   const cfg = deps.config ?? loadConfig()
+  const rpc = deps.rpc ?? createRpcClient()
   const splitsEnabled = cfg.splits
   const notifyOn = cfg.notifications
   const resolveServerUrl =
-    deps.serverUrlResolver ?? createDefaultServerUrlResolver($)
+    deps.serverUrlResolver ?? createDefaultServerUrlResolver(rpc)
 
-  // requestID -> sessionID owning the request. Tracking the owner lets
-  // session.error scope its cleanup so a subagent error does not nuke the
-  // parent session's outstanding permission/question state.
-  const pendingPermissions = new Map<string, string>()
-  const pendingQuestions = new Map<string, string>()
+  // Read at factory invocation (not module load) so a host that adjusts the
+  // env between import and plugin construction sees the latest value.
+  const originalSurfaceId = process.env.CMUX_SURFACE_ID || undefined
 
-  const originalSurfaceId = process.env.CMUX_SURFACE_ID
-
-  // activeSplits values are either a real surface id (e.g. "surface:5") or the
-  // sentinel PENDING_SPLIT, which marks a session whose split is queued but
-  // not yet created. The sentinel lets `session.deleted` cancel a queued split
-  // before it allocates a surface, which would otherwise orphan a terminal
-  // (the session id never reappears so cleanup would never run).
+  // activeSplits values are either a real surface id or the sentinel
+  // PENDING_SPLIT, which marks a session whose split is queued but not yet
+  // created. The sentinel lets `session.deleted` cancel a queued split.
   const PENDING_SPLIT = "__pending__"
   const activeSplits = new Map<string, string>()
 
-  // Rightmost surface in each of the 3 rows (top-right, bottom-right, bottom-left)
-  // Used as split targets when adding new columns. Typed as a fixed 3-tuple so
-  // the grid layout invariant is enforced at the type level.
+  // Last title written to the workspace. session.updated fires for many
+  // reasons (message counts, activity timestamps) so we dedupe at the
+  // application layer instead of in cmux.
+  let lastWorkspaceTitle: string | undefined
+
+  // Grid frontier for subagent splits. rowFrontier[i] is the rightmost
+  // surface in row i (top-right, middle-right, bottom-right). Used as
+  // anchor for the next column once we expand past the initial 3×3.
   const rowFrontier: [string | undefined, string | undefined, string | undefined] =
     [undefined, undefined, undefined]
   let agentCount = 0
 
-  // Serialize split operations so cmux's grid stays consistent under bursts of
-  // `session.created` events. `then(fn, fn)` makes the queue resilient: if a
-  // previous op rejected, the next op still runs (the rejection value is
-  // passed as the resolved value to `fn`, which ignores its argument).
+  // Last assistant text snippet per primary session. Captured from
+  // message.part.updated so we can use it as the `Done:` notification body.
+  // Bounded to 300 chars to keep notifications skim-friendly.
+  const lastAssistantText = new Map<string, string>()
+  // Track which messages belong to which session/role so we know whether a
+  // text part is from an assistant. Bounded ring to cap memory.
+  const messageRoles = new Map<string, { sessionId: string; role: string }>()
+  const MAX_MESSAGE_ROLES = 200
+  const MAX_ASSISTANT_TEXT = 300
+
+  // Serialize split operations so cmux's grid stays consistent under bursts
+  // of session.created events.
   let splitQueue = Promise.resolve<unknown>(undefined)
   function enqueueSplitOp<T>(fn: () => Promise<T>): Promise<T> {
     const result = splitQueue.then(fn, fn)
@@ -494,122 +418,151 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
     const surfaceId = activeSplits.get(sessionId)
     if (!surfaceId) return
     activeSplits.delete(sessionId)
-    // If the split was still queued (no real surface yet), just dropping the
-    // entry is enough — the queued op will see the missing PENDING marker and
-    // bail before calling createSplit. Avoid issuing closeSurface for the
-    // sentinel since cmux does not know about it.
     if (surfaceId !== PENDING_SPLIT) {
-      await sendKeyToSurface($, surfaceId, "C-c")
-      await new Promise((resolve) => setTimeout(resolve, 50))
-      await sendKeyToSurface($, surfaceId, "C-c")
-      await new Promise((resolve) => setTimeout(resolve, 100))
+      // Probe the surface before we send keys. If the user already closed
+      // it manually we'd otherwise spam `C-c` into the void.
+      const alive = await isSurfaceAlive(rpc, surfaceId)
+      if (alive) {
+        // Two C-c's: first clears any buffered input, second exits the TUI.
+        await sendKeyToSurface(rpc, surfaceId, "C-c")
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        await sendKeyToSurface(rpc, surfaceId, "C-c")
+        await new Promise((resolve) => setTimeout(resolve, 100))
 
-      const result = await closeSurface($, surfaceId)
-      if (!result.ok) {
-        await log($, `close-surface failed for ${surfaceId}: ${result.error}`, {
-          level: "warn",
-          source: "opencode-cmux",
-        })
+        const result = await closeSurface(rpc, surfaceId)
+        if (!result.ok) {
+          await log(rpc, `close-surface failed for ${surfaceId}: ${result.error}`, {
+            level: "warn",
+            source: "opencode-cmux",
+          })
+        }
       }
       // Clear the closed surface from the row frontier so subsequent splits
-      // past the initial 3x3 grid (n >= 3) do not target a dead surface,
-      // which would cause cmux new-split to fail and silently abort split
-      // creation for every later subagent.
+      // past the initial 3x3 grid do not target a dead surface.
       for (let i = 0; i < rowFrontier.length; i++) {
         if (rowFrontier[i] === surfaceId) rowFrontier[i] = undefined
       }
     }
-    if (activeSplits.size === 0) {
-      resetGridState()
-    }
-  }
-
-  function isWaitingForInput(): boolean {
-    return pendingPermissions.size > 0 || pendingQuestions.size > 0
-  }
-
-  function getPermissionRequestID(source: any): string | undefined {
-    if (!source) return undefined
-    const rawID = source.id ?? source.requestID ?? source.permissionID
-    if (typeof rawID !== "string") return undefined
-    const trimmed = rawID.trim()
-    return trimmed === "" ? undefined : trimmed
-  }
-
-  function getQuestionRequestID(source: any): string | undefined {
-    if (!source) return undefined
-    const rawID = source.id ?? source.requestID
-    if (typeof rawID !== "string") return undefined
-    const trimmed = rawID.trim()
-    return trimmed === "" ? undefined : trimmed
-  }
-
-  async function fetchSession(
-    sessionID: string,
-  ): Promise<{ title: string; parentID?: string } | null> {
-    try {
-      const result = await client.session.get({ path: { id: sessionID } })
-      if (result.data) {
-        return { title: result.data.title, parentID: result.data.parentID }
-      }
-      return null
-    } catch {
-      return null
-    }
+    if (activeSplits.size === 0) resetGridState()
   }
 
   /**
-   * Transition the sidebar back to the "working" state. cmux's sidebar
-   * surfaces the latest log line AND the most recent unread notifications
-   * under the status pill, so without cleanup a "Done: …" notification or
-   * a stale "Question: …" log line keeps contradicting the pill across the
-   * next turn. Clear both, then set the pill. Called from every code path
-   * that flips the pill back to working: session.status:busy,
-   * permission.replied, question.replied|rejected.
+   * Transition the sidebar back to "working" state. Dismisses already-read
+   * notifications (scoped to this tab now, not global) so stale "Done:"
+   * lines don't linger under the new pill.
    */
   async function resumeWorking(): Promise<void> {
-    await clearLog($)
-    await markWorkspaceNotificationsRead($)
-    await setStatus($, "opencode", "working", {
+    await dismissReadNotifications(rpc)
+    await setStatus(rpc, "opencode", "working", {
       icon: "terminal",
       color: "#f59e0b",
     })
+  }
+
+  /**
+   * Update the workspace title for a primary session. No-op for subagents
+   * (those have split tabs renamed separately) and dedupes against the last
+   * title written.
+   */
+  async function maybeRenameWorkspace(sessionID: string): Promise<void> {
+    if (!cfg.renameWorkspace) return
+    const session = await fetchSession(client, sessionID)
+    if (!session || session.parentID) return
+    const title = session.title
+    if (title === lastWorkspaceTitle) return
+    lastWorkspaceTitle = title
+    await renameWorkspace(rpc, title)
+  }
+
+  /**
+   * Track the last assistant text per session by observing message.* events.
+   * Mirrors the pattern from cmux's native cmux-feed.js but kept narrow —
+   * we only care about non-empty assistant text in order to give the user a
+   * useful body line in the `Done:` notification.
+   */
+  function trackMessage(event: RoutedEvent): void {
+    if (event.type === "message.updated") {
+      const props = event.properties as Record<string, unknown>
+      const info = (props.info ?? props.message) as Record<string, unknown> | undefined
+      if (!info) return
+      const messageId = typeof info.id === "string" ? info.id : undefined
+      const sessionId =
+        typeof info.sessionID === "string"
+          ? info.sessionID
+          : typeof props.sessionID === "string"
+            ? props.sessionID
+            : undefined
+      const role = typeof info.role === "string" ? info.role : undefined
+      if (messageId && sessionId && role) {
+        messageRoles.set(messageId, { sessionId, role })
+        // Trim oldest entry when over budget; Map iteration is insertion
+        // order so .keys().next().value is the first inserted.
+        if (messageRoles.size > MAX_MESSAGE_ROLES) {
+          const oldest = messageRoles.keys().next().value
+          if (oldest !== undefined) messageRoles.delete(oldest)
+        }
+      }
+      return
+    }
+    if (event.type !== "message.part.updated") return
+    const props = event.properties as Record<string, unknown>
+    const part = (props.part ?? {}) as Record<string, unknown>
+    if (part.type !== "text") return
+    const messageID = typeof part.messageID === "string" ? part.messageID : undefined
+    if (!messageID) return
+    const meta = messageRoles.get(messageID)
+    if (!meta || meta.role !== "assistant") return
+    const rawText =
+      typeof part.text === "string"
+        ? part.text
+        : typeof part.textDelta === "string"
+          ? part.textDelta
+          : typeof part.content === "string"
+            ? part.content
+            : undefined
+    if (!rawText) return
+    const normalized = rawText.replace(/\s+/g, " ").trim()
+    if (!normalized) return
+    const trimmed =
+      normalized.length > MAX_ASSISTANT_TEXT
+        ? normalized.slice(0, MAX_ASSISTANT_TEXT - 1) + "…"
+        : normalized
+    lastAssistantText.set(meta.sessionId, trimmed)
   }
 
   return {
     async event({ event }) {
       const e = event as RoutedEvent
 
+      trackMessage(e)
+
       // Shutdown cleanup: remove the cmux sidebar status pill so a lingering
-      // "working" / "waiting" / "question" entry does not survive past the
-      // opencode process. The plugin owns the "opencode" key (it is the only
-      // writer), so a blind clear is safe. We listen for both the v1
-      // server.instance.disposed and the v2 global.disposed events; whichever
-      // fires first wins and the second is a harmless no-op against an
-      // already-cleared key. Pending request maps are also dropped so a
-      // restart in the same surface starts clean.
+      // pill does not survive past the opencode process. Listen for both v1
+      // (server.instance.disposed) and v2 (global.disposed); whichever fires
+      // first wins, the other is a harmless no-op.
       if (e.type === "server.instance.disposed" || e.type === "global.disposed") {
-        pendingPermissions.clear()
-        pendingQuestions.clear()
-        await clearStatus($, "opencode")
+        await clearStatus(rpc, "opencode")
+        rpc.close()
         return
       }
 
       if (e.type === "session.created") {
         const info = e.properties.info
+        if (info && !info.parentID) {
+          // Awaited so a fast follow-up event sees the title already
+          // updated, and so tests can observe the rename deterministically.
+          await maybeRenameWorkspace(info.id)
+        }
         if (splitsEnabled && info?.parentID) {
-          // Reserve the slot BEFORE the first await. resolveServerUrl() may
-          // take dozens of milliseconds (lsof), during which session.deleted
-          // can fire — without a synchronous reservation, removeAndClose
-          // would find nothing to cancel and the eventual createSplit would
-          // orphan a terminal.
+          // Reserve the slot BEFORE the first await. resolveServerUrl()
+          // takes 1+ RTTs, during which session.deleted can fire. Without
+          // a synchronous reservation, removeAndClose finds nothing to
+          // cancel and the eventual createSplit orphans a surface.
           if (activeSplits.has(info.id)) return
           activeSplits.set(info.id, PENDING_SPLIT)
 
           const url = await resolveServerUrl()
 
-          // Cancelled during URL resolution (session.deleted fired and
-          // cleared our entry), or no URL — drop the reservation and bail.
           if (!url || activeSplits.get(info.id) !== PENDING_SPLIT) {
             if (activeSplits.get(info.id) === PENDING_SPLIT) {
               activeSplits.delete(info.id)
@@ -619,7 +572,6 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
           }
 
           await enqueueSplitOp(async () => {
-            // Cancelled while queued — caller already cleared the entry.
             if (activeSplits.get(info.id) !== PENDING_SPLIT) return
 
             let direction: SplitDirection
@@ -641,9 +593,12 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
               fromSurface = rowFrontier[rowIdx]
             }
 
-            const surfaceId = await createSplit($, direction, fromSurface)
-            if (!surfaceId) {
-              // Drop the reservation so we don't leak a PENDING entry.
+            const surface: SurfaceInfo | null = await createSplit(
+              rpc,
+              direction,
+              fromSurface,
+            )
+            if (!surface) {
               if (activeSplits.get(info.id) === PENDING_SPLIT) {
                 activeSplits.delete(info.id)
                 if (activeSplits.size === 0) resetGridState()
@@ -651,14 +606,13 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
               return
             }
 
-            // Re-check: cancellation could have raced the createSplit call.
+            // Cancellation could have raced the createSplit RPC.
             if (activeSplits.get(info.id) !== PENDING_SPLIT) {
-              // We created a surface for a session that is already gone.
-              // Close it to avoid an orphaned terminal.
-              closeSurface($, surfaceId).catch(() => {})
+              closeSurface(rpc, surface.surface_id).catch(() => {})
               return
             }
 
+            const surfaceId = surface.surface_id
             if (n < 3) {
               rowFrontier[n] = surfaceId
             } else {
@@ -670,11 +624,11 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
             agentCount++
 
             const attachCmd = `opencode attach ${url} --session ${info.id}`
-            await sendToSurface($, surfaceId, attachCmd)
-            await sendKeyToSurface($, surfaceId, "enter")
+            await sendToSurface(rpc, surfaceId, attachCmd)
+            await sendKeyToSurface(rpc, surfaceId, "enter")
 
             if (originalSurfaceId) {
-              await focusSurface($, originalSurfaceId)
+              await focusSurface(rpc, originalSurfaceId)
             }
           })
         }
@@ -683,7 +637,22 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
 
       if (e.type === "session.deleted") {
         const info = e.properties.info
-        if (info?.id) await removeAndClose(info.id)
+        if (info?.id) {
+          lastAssistantText.delete(info.id)
+          await removeAndClose(info.id)
+        }
+        return
+      }
+
+      // opencode refines session titles shortly after creation (derived from
+      // the first user message). Re-rename on session.updated so the
+      // workspace catches up; maybeRenameWorkspace dedupes against the last
+      // title written, so repeat events without a title change are free.
+      if (e.type === "session.updated") {
+        const info = e.properties.info
+        if (info?.id && !info.parentID) {
+          await maybeRenameWorkspace(info.id)
+        }
         return
       }
 
@@ -691,86 +660,49 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
         const { sessionID, status } = e.properties
 
         if (status.type === "busy") {
-          if (!isWaitingForInput()) {
-            await resumeWorking()
-          }
+          await resumeWorking()
           return
         }
 
         if (status.type === "idle") {
-          if (isWaitingForInput()) {
-            return
-          }
-
-          const session = await fetchSession(sessionID)
+          const session = await fetchSession(client, sessionID)
+          const isSubagent = activeSplits.has(sessionID) || !!session?.parentID
           const title = session?.title ?? sessionID
 
-          if (!session?.parentID) {
-            if (notifyOn.done) await notify($, { title: `Done: ${title}` })
-            await log($, `Done: ${title}`, { level: "success", source: "opencode" })
-            await clearStatus($, "opencode")
-          } else {
-            await log($, `Subagent finished: ${title}`, {
-              level: "info",
-              source: "opencode",
-            })
-
+          if (isSubagent) {
             if (cfg.splitClose.success === "close") {
               await removeAndClose(sessionID)
             } else {
               const surfaceId = activeSplits.get(sessionID)
               if (surfaceId && surfaceId !== PENDING_SPLIT) {
-                await renameTab($, surfaceId, `✓ ${title}`)
+                await renameTab(rpc, surfaceId, `✓ ${title}`)
               }
             }
+            return
           }
+
+          // Primary session done. Use the last assistant text as the body
+          // for the notification when we have one; falls back to title only.
+          if (notifyOn.done) {
+            const body = lastAssistantText.get(sessionID)
+            await notify(rpc, body ? { title: `Done: ${title}`, body } : { title: `Done: ${title}` })
+          }
+          await clearStatus(rpc, "opencode")
+          // Re-rename in case the session title was refined between create
+          // and idle. No-op when renameWorkspace is disabled.
+          await maybeRenameWorkspace(sessionID)
           return
         }
       }
 
       if (e.type === "session.error") {
         const sessionID = e.properties.sessionID
-
-        if (sessionID) {
-          // Scoped cleanup: only drop pending entries that belong to the
-          // erroring session, plus anything we couldn't scope (UNKNOWN_*)
-          // which preserves the prior global-clear behavior for those edge
-          // payloads. This stops a subagent error from flipping the parent
-          // session's pending status away.
-          for (const [id, owner] of pendingPermissions) {
-            if (owner === sessionID || owner === UNKNOWN_SESSION_ID) {
-              pendingPermissions.delete(id)
-            }
-          }
-          for (const [id, owner] of pendingQuestions) {
-            if (owner === sessionID || owner === UNKNOWN_SESSION_ID) {
-              pendingQuestions.delete(id)
-            }
-          }
-        } else {
-          // No sessionID on the error event — fall back to the historical
-          // global clear, since we cannot tell which session is erroring.
-          pendingPermissions.clear()
-          pendingQuestions.clear()
-        }
-
         const title = sessionID
-          ? (await fetchSession(sessionID))?.title ?? sessionID
+          ? (await fetchSession(client, sessionID))?.title ?? sessionID
           : "unknown session"
 
-        if (notifyOn.error) await notify($, { title: `Error: ${title}` })
-        await log($, `Error in session: ${title}`, {
-          level: "error",
-          source: "opencode",
-        })
-        // Only clear the visible status if no other session is still waiting
-        // on input. Otherwise we'd hide a parent's "waiting" indicator when
-        // a subagent errors, leaving the user confused about what the UI
-        // means. The scoped pending-cleanup above guarantees entries that
-        // belong to this session are already gone.
-        if (!isWaitingForInput()) {
-          await clearStatus($, "opencode")
-        }
+        if (notifyOn.error) await notify(rpc, { title: `Error: ${title}` })
+        await clearStatus(rpc, "opencode")
 
         if (sessionID) {
           if (cfg.splitClose.error === "close") {
@@ -778,118 +710,73 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
           } else {
             const surfaceId = activeSplits.get(sessionID)
             if (surfaceId && surfaceId !== PENDING_SPLIT) {
-              await renameTab($, surfaceId, `✗ ${title}`)
+              await renameTab(rpc, surfaceId, `✗ ${title}`)
             }
           }
         }
         return
       }
-
-      if (e.type === "permission.asked" || e.type === "permission.updated") {
-        const id = getPermissionRequestID(e.properties)
-        if (id && !pendingPermissions.has(id)) {
-          pendingPermissions.set(id, getSessionID(e.properties))
-          const subtitle = permissionSubtitle(e.properties)
-          await setStatus($, "opencode", "waiting", {
-            icon: "lock",
-            color: "#ef4444",
-          })
-          if (notifyOn.permission)
-            await notify($, { title: "Needs your permission", subtitle })
-          await log($, `Permission requested: ${subtitle}`, {
-            level: "info",
-            source: "opencode",
-          })
-        }
-        return
-      }
-
-      if (e.type === "permission.replied") {
-        const id = getPermissionRequestID(e.properties)
-        if (id) {
-          pendingPermissions.delete(id)
-        }
-
-        if (!isWaitingForInput()) {
-          await resumeWorking()
-        }
-        return
-      }
-
-      if (e.type === "question.asked") {
-        const id = getQuestionRequestID(e.properties)
-        if (id) {
-          pendingQuestions.set(id, getSessionID(e.properties))
-        }
-
-        const header = e.properties.questions?.[0]?.header ?? "Question"
-        await setStatus($, "opencode", "question", {
-          icon: "help-circle",
-          color: "#a855f7",
-        })
-        if (notifyOn.question)
-          await notify($, { title: "Has a question", subtitle: header })
-        await log($, `Question: ${header}`, { level: "info", source: "opencode" })
-        return
-      }
-
-      if (e.type === "question.replied" || e.type === "question.rejected") {
-        const id = getQuestionRequestID(e.properties)
-        if (id) {
-          pendingQuestions.delete(id)
-        }
-
-        if (!isWaitingForInput()) {
-          await resumeWorking()
-        }
-        return
-      }
-    },
-
-    async "permission.ask"(input) {
-      const id = getPermissionRequestID(input as any)
-
-      // Dedupe against an already-pending request. The "permission.updated"
-      // event path and this hook can both fire for the same Permission;
-      // without this guard, whichever ran second emitted a duplicate
-      // notification, log, and status update. The event path has the
-      // mirror guard at the top of its branch. When no id is available
-      // (malformed payload) we fall through so the user still gets a
-      // notification — better noisy than silently dropped.
-      if (id && pendingPermissions.has(id)) return
-
-      if (id) {
-        // SDK Permission type guarantees sessionID, but getSessionID falls
-        // back to UNKNOWN_SESSION_ID for malformed runtime payloads.
-        pendingPermissions.set(id, getSessionID(input))
-      }
-
-      const subtitle = permissionSubtitle(input)
-      await setStatus($, "opencode", "waiting", {
-        icon: "lock",
-        color: "#ef4444",
-      })
-      if (notifyOn.permission)
-        await notify($, { title: "Needs your permission", subtitle })
-      await log($, `Permission requested: ${subtitle}`, {
-        level: "info",
-        source: "opencode",
-      })
     },
   }
 }
 
-/**
- * The opencode plugin entry point. Wires real production dependencies
- * (filesystem config + lsof-based server-url discovery) and delegates to
- * createCmuxPlugin for the hook implementation.
- */
-const plugin: Plugin = async ({ client, $ }) => createCmuxPlugin({ client, $ })
+// =========================================================================
+// Native-plugin presence probe
+// =========================================================================
 
-// The shape opencode expects at the default export. @opencode-ai/plugin
-// does not export a public type for this (the loader inspects the module
-// structurally), so declare it locally and apply with `satisfies` to keep
-// the literal's inferred type intact while still catching shape drift.
+type NativePluginStatus = {
+  message: string
+  /** "info" when fully integrated, "warn" when missing recommended pieces. */
+  level: "info" | "warn"
+}
+
+/**
+ * Check whether cmux's native opencode plugins are installed alongside ours.
+ * When present, they handle session restore and Feed approvals — features we
+ * deliberately don't reimplement.
+ */
+function describeNativePluginPresence(): NativePluginStatus {
+  const configDir = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode")
+  const sessionPath = join(configDir, "plugins", "cmux-session.js")
+  const feedPath = join(configDir, "plugins", "cmux-feed.js")
+  const hasSession = existsSync(sessionPath)
+  const hasFeed = existsSync(feedPath)
+  if (hasSession && hasFeed) {
+    return {
+      level: "info",
+      message:
+        "cmux native session+feed plugins detected; permission/question events handled by Feed",
+    }
+  }
+  if (hasFeed) return { level: "info", message: "cmux native feed plugin detected" }
+  if (hasSession) return { level: "info", message: "cmux native session plugin detected" }
+  return {
+    level: "warn",
+    message:
+      "cmux native plugins not installed — run `cmux hooks opencode install` for session restore and Feed approvals",
+  }
+}
+
+// =========================================================================
+// Entry point
+// =========================================================================
+
+const plugin: Plugin = async ({ client }) => {
+  // Build the hooks object first so the same RPC client used for events is
+  // also used for the startup log. We intentionally do NOT write to stdout
+  // or stderr here — opencode's TUI commandeers stdio and any stray
+  // console.* write lands in the prompt box and never goes away. cmux's
+  // log.append puts the line in the activity log sidebar where it belongs.
+  const rpc = createRpcClient()
+  const hooks = createCmuxPlugin({ client, rpc })
+  if (isInCmux()) {
+    const status = describeNativePluginPresence()
+    // Fire-and-forget; log() is a no-op when not in cmux.
+    void log(rpc, status.message, { level: status.level, source: "opencode-cmux" })
+  }
+  return hooks
+}
+
 type PluginModule = { id: string; server: Plugin }
 
 export default {
