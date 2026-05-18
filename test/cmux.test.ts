@@ -1,16 +1,13 @@
-// IMPORTANT: cmux.ts reads CMUX_* env vars at module-load time and caches
-// the result of isInCmux(). Set the env before the dynamic import so every
-// wrapper in cmux.ts believes we are inside cmux.
+// IMPORTANT: cmux.ts reads CMUX_* env vars at module-load time. Set them
+// BEFORE the dynamic import so the wrappers think they're running inside
+// cmux (otherwise every call short-circuits).
 process.env.CMUX_WORKSPACE_ID = "test-workspace"
-// Clear any pane label that would otherwise prefix notification bodies.
-delete process.env.TMUX_PANE
-delete process.env.CMUX_BUNDLED_CLI_PATH
-delete process.env.CMUX_SOCKET_PATH
+process.env.CMUX_TAB_ID = "test-tab"
+process.env.CMUX_SURFACE_ID = "test-surface"
 
 import { test, expect } from "bun:test"
+import { makeFakeRpc } from "./_fake-rpc"
 
-// Dynamic import after env mutation so the module's top-level env reads see
-// the test values.
 const cmux = await import("../src/cmux")
 const {
   notify,
@@ -26,123 +23,15 @@ const {
   renameTab,
   renameWorkspace,
   isInCmux,
+  isSurfaceAlive,
+  listeningPort,
 } = cmux
 
 // ---------------------------------------------------------------------------
-// makeFakeShell — records every $-tagged command and returns scripted output.
+// Sanity
 // ---------------------------------------------------------------------------
 
-type Recorded = {
-  /** The reassembled command after flattening string/array expressions. */
-  command: string
-  /** Whether .quiet() and .nothrow() were called on the BunShellPromise. */
-  quiet: boolean
-  nothrow: boolean
-}
-
-type ResponseScript = {
-  stdout?: string
-  stderr?: string
-  exitCode?: number
-  throwError?: Error
-}
-
-function makeFakeShell(scripts: Array<ResponseScript> = []) {
-  const recorded: Recorded[] = []
-  let scriptIdx = 0
-
-  function flatten(expr: unknown): string {
-    if (typeof expr === "string") return expr
-    if (typeof expr === "number" || typeof expr === "boolean") return String(expr)
-    if (Array.isArray(expr)) return expr.map(flatten).join(" ")
-    if (expr && typeof expr === "object") {
-      const raw = (expr as { raw?: unknown }).raw
-      if (typeof raw === "string") return raw
-      const toS = (expr as { toString?: () => string }).toString
-      if (typeof toS === "function") return toS.call(expr)
-    }
-    return String(expr)
-  }
-
-  function buildCommand(strings: TemplateStringsArray, exprs: unknown[]): string {
-    let out = strings[0] ?? ""
-    for (let i = 0; i < exprs.length; i++) {
-      out += flatten(exprs[i]) + (strings[i + 1] ?? "")
-    }
-    return out.replace(/\s+/g, " ").trim()
-  }
-
-  function makePromise(rec: Recorded): any {
-    const script = scripts[scriptIdx++] ?? {}
-    if (script.throwError) {
-      const p: any = Promise.reject(script.throwError)
-      p.quiet = () => {
-        rec.quiet = true
-        return p
-      }
-      p.nothrow = () => {
-        rec.nothrow = true
-        return p
-      }
-      p.cwd = () => p
-      p.env = () => p
-      p.throws = () => p
-      return p
-    }
-    const stdoutStr = script.stdout ?? ""
-    const stderrStr = script.stderr ?? ""
-    const exitCode = script.exitCode ?? 0
-    const output = {
-      stdout: Buffer.from(stdoutStr),
-      stderr: Buffer.from(stderrStr),
-      exitCode,
-      text: (_enc?: BufferEncoding) => stdoutStr,
-      json: () => JSON.parse(stdoutStr),
-      arrayBuffer: () => Buffer.from(stdoutStr).buffer,
-      bytes: () => new Uint8Array(Buffer.from(stdoutStr)),
-      blob: () => new Blob([stdoutStr]),
-    }
-    const promise: any = Promise.resolve(output)
-    promise.quiet = () => {
-      rec.quiet = true
-      return promise
-    }
-    promise.nothrow = () => {
-      rec.nothrow = true
-      return promise
-    }
-    promise.text = async (_enc?: BufferEncoding) => stdoutStr
-    promise.json = async () => JSON.parse(stdoutStr)
-    promise.cwd = () => promise
-    promise.env = () => promise
-    promise.throws = () => promise
-    return promise
-  }
-
-  const shell: any = (strings: TemplateStringsArray, ...exprs: unknown[]) => {
-    const rec: Recorded = {
-      command: buildCommand(strings, exprs),
-      quiet: false,
-      nothrow: false,
-    }
-    recorded.push(rec)
-    return makePromise(rec)
-  }
-  shell.braces = (p: string) => [p]
-  shell.escape = (s: string) => s
-  shell.env = () => shell
-  shell.cwd = () => shell
-  shell.nothrow = () => shell
-  shell.throws = () => shell
-
-  return { shell, recorded, reset: () => recorded.splice(0, recorded.length) }
-}
-
-// ---------------------------------------------------------------------------
-// Sanity check
-// ---------------------------------------------------------------------------
-
-test("isInCmux is true when CMUX_WORKSPACE_ID is set", () => {
+test("isInCmux is true when CMUX_WORKSPACE_ID is set at import time", () => {
   expect(isInCmux()).toBe(true)
 })
 
@@ -150,184 +39,271 @@ test("isInCmux is true when CMUX_WORKSPACE_ID is set", () => {
 // notify
 // ---------------------------------------------------------------------------
 
-test("notify shells out via cmux rpc notification.create with title and body", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await notify(shell, { title: "Hello", subtitle: "World" })
-  expect(recorded).toHaveLength(1)
-  expect(recorded[0].quiet).toBe(true)
-  expect(recorded[0].nothrow).toBe(true)
-  // Command begins with the cmux binary and routes to notification.create
-  expect(recorded[0].command).toContain("cmux rpc notification.create")
-  // JSON payload includes title and body
-  expect(recorded[0].command).toContain('"title":"Hello"')
-  expect(recorded[0].command).toContain('"body":"World"')
+test("notify calls notification.create with title and joined body", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await notify(rpc, { title: "Hello", subtitle: "World" })
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toEqual({
+    method: "notification.create",
+    params: { title: "Hello", body: "World" },
+  })
 })
 
-test("notify omits subtitle when not provided", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await notify(shell, { title: "Just a title" })
-  expect(recorded[0].command).toContain('"title":"Just a title"')
-  expect(recorded[0].command).toContain('"body":""')
+test("notify omits subtitle/body when not provided", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await notify(rpc, { title: "Just title" })
+  expect(calls[0]?.params).toEqual({ title: "Just title", body: "" })
 })
 
 test("notify joins subtitle and body with em-dash separator", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await notify(shell, {
-    title: "T",
-    subtitle: "sub",
-    body: "more",
+  const { rpc, calls } = makeFakeRpc()
+  await notify(rpc, { title: "T", subtitle: "sub", body: "more" })
+  expect(calls[0]?.params.body).toBe("sub — more")
+})
+
+test("notify with surface_id routes to notification.create_for_surface", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await notify(rpc, { title: "T", body: "b", surface_id: "surf:9" })
+  expect(calls[0]?.method).toBe("notification.create_for_surface")
+  expect(calls[0]?.params.surface_id).toBe("surf:9")
+})
+
+// ---------------------------------------------------------------------------
+// setStatus / clearStatus
+// ---------------------------------------------------------------------------
+
+test("setStatus sends key, text, and optional icon/color via status.set", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await setStatus(rpc, "opencode", "working")
+  expect(calls[0]?.method).toBe("status.set")
+  expect(calls[0]?.params).toEqual({ key: "opencode", text: "working" })
+
+  await setStatus(rpc, "opencode", "waiting", { icon: "lock", color: "#ef4444" })
+  expect(calls[1]?.params).toEqual({
+    key: "opencode",
+    text: "waiting",
+    icon: "lock",
+    color: "#ef4444",
   })
-  expect(recorded[0].command).toContain("sub — more")
 })
 
-// ---------------------------------------------------------------------------
-// setStatus
-// ---------------------------------------------------------------------------
-
-test("setStatus includes --icon and --color only when provided", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await setStatus(shell, "opencode", "working")
-  expect(recorded[0].command).toContain("cmux set-status opencode working")
-  expect(recorded[0].command).not.toContain("--icon")
-  expect(recorded[0].command).not.toContain("--color")
-
-  await setStatus(shell, "opencode", "waiting", { icon: "lock", color: "#ef4444" })
-  expect(recorded[1].command).toContain("--icon lock")
-  expect(recorded[1].command).toContain("--color #ef4444")
+test("setStatus falls back to workspace.action when status.set fails", async () => {
+  const { rpc, calls } = makeFakeRpc([
+    { ok: false, error: { message: "unknown method" } },
+  ])
+  await setStatus(rpc, "opencode", "idle")
+  expect(calls).toHaveLength(2)
+  expect(calls[1]?.method).toBe("workspace.action")
+  expect(calls[1]?.params.action).toBe("set-status")
 })
 
-// ---------------------------------------------------------------------------
-// clearStatus
-// ---------------------------------------------------------------------------
-
-test("clearStatus invokes cmux clear-status with the key", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await clearStatus(shell, "opencode")
-  expect(recorded[0].command).toBe("cmux clear-status opencode")
+test("clearStatus uses status.clear and falls back on failure", async () => {
+  const { rpc, calls } = makeFakeRpc([{ ok: false, error: { message: "no" } }])
+  await clearStatus(rpc, "opencode")
+  expect(calls[0]?.method).toBe("status.clear")
+  expect(calls[1]?.method).toBe("workspace.action")
+  expect(calls[1]?.params.action).toBe("clear-status")
 })
 
 // ---------------------------------------------------------------------------
 // log
 // ---------------------------------------------------------------------------
 
-test("log maps the 'warn' alias to the cmux 'warning' level", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await log(shell, "something happened", { level: "warn", source: "opencode" })
-  expect(recorded[0].command).toContain("--level warning")
-  expect(recorded[0].command).toContain("--source opencode")
-  expect(recorded[0].command).toContain("-- something happened")
+test("log maps 'warn' to cmux's 'warning' level", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await log(rpc, "uh oh", { level: "warn", source: "test" })
+  expect(calls[0]?.method).toBe("log.append")
+  expect(calls[0]?.params.level).toBe("warning")
 })
 
 test("log forwards a known level unchanged", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await log(shell, "boom", { level: "error" })
-  expect(recorded[0].command).toContain("--level error")
+  const { rpc, calls } = makeFakeRpc()
+  await log(rpc, "boom", { level: "error" })
+  expect(calls[0]?.params.level).toBe("error")
 })
 
 // ---------------------------------------------------------------------------
 // createSplit
 // ---------------------------------------------------------------------------
 
-test("createSplit parses surface:<n> out of the OK response", async () => {
-  const { shell } = makeFakeShell([
-    { stdout: "OK surface:5 workspace:2", exitCode: 0 },
+test("createSplit returns SurfaceInfo on success", async () => {
+  const { rpc, calls } = makeFakeRpc([
+    {
+      ok: true,
+      result: {
+        surface_id: "surf:5",
+        workspace_id: "ws:1",
+        surface_ref: "surface:5",
+      },
+    },
   ])
-  const sid = await createSplit(shell, "right")
-  expect(sid).toBe("surface:5")
+  const info = await createSplit(rpc, "right")
+  expect(info).toEqual({ surface_id: "surf:5", workspace_id: "ws:1" })
+  expect(calls[0]?.method).toBe("surface.split")
+  expect(calls[0]?.params.direction).toBe("right")
 })
 
-test("createSplit passes --surface when fromSurface is provided", async () => {
-  const { shell, recorded } = makeFakeShell([
-    { stdout: "OK surface:9 workspace:1" },
+test("createSplit passes surface_id when fromSurface is provided", async () => {
+  const { rpc, calls } = makeFakeRpc([
+    { ok: true, result: { surface_id: "s:9", workspace_id: "ws:1" } },
   ])
-  await createSplit(shell, "down", "surface:3")
-  expect(recorded[0].command).toContain("cmux new-split down --surface surface:3")
+  await createSplit(rpc, "down", "surf:anchor")
+  expect(calls[0]?.params).toEqual({ direction: "down", surface_id: "surf:anchor" })
 })
 
-test("createSplit returns null on empty output", async () => {
-  const { shell } = makeFakeShell([{ stdout: "" }])
-  expect(await createSplit(shell, "right")).toBeNull()
+test("createSplit returns null on rpc failure", async () => {
+  const { rpc } = makeFakeRpc([{ ok: false, error: { message: "denied" } }])
+  expect(await createSplit(rpc, "right")).toBeNull()
 })
 
-test("createSplit returns null when output has no surface token", async () => {
-  const { shell } = makeFakeShell([{ stdout: "ERROR something went wrong" }])
-  expect(await createSplit(shell, "right")).toBeNull()
+test("createSplit returns null when result is missing surface_id", async () => {
+  const { rpc } = makeFakeRpc([{ ok: true, result: { workspace_id: "x" } }])
+  expect(await createSplit(rpc, "right")).toBeNull()
 })
 
 // ---------------------------------------------------------------------------
 // focus / send / send-key / close
 // ---------------------------------------------------------------------------
 
-test("focusSurface invokes cmux focus-surface --surface <id>", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await focusSurface(shell, "surface:7")
-  expect(recorded[0].command).toBe("cmux focus-surface --surface surface:7")
+test("focusSurface calls surface.focus with surface_id", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await focusSurface(rpc, "surf:7")
+  expect(calls[0]?.method).toBe("surface.focus")
+  expect(calls[0]?.params).toEqual({ surface_id: "surf:7" })
 })
 
-test("sendToSurface invokes cmux send with --surface and the payload", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await sendToSurface(shell, "surface:1", "opencode attach http://localhost:1234")
-  expect(recorded[0].command).toBe(
-    "cmux send --surface surface:1 opencode attach http://localhost:1234",
-  )
+test("sendToSurface calls surface.send_text", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await sendToSurface(rpc, "surf:1", "opencode attach http://localhost:1234")
+  expect(calls[0]?.method).toBe("surface.send_text")
+  expect(calls[0]?.params).toEqual({
+    surface_id: "surf:1",
+    text: "opencode attach http://localhost:1234",
+  })
 })
 
-test("sendKeyToSurface invokes cmux send-key with --surface and the key", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await sendKeyToSurface(shell, "surface:2", "enter")
-  expect(recorded[0].command).toBe("cmux send-key --surface surface:2 enter")
+test("sendKeyToSurface calls surface.send_key", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await sendKeyToSurface(rpc, "surf:2", "enter")
+  expect(calls[0]?.method).toBe("surface.send_key")
+  expect(calls[0]?.params).toEqual({ surface_id: "surf:2", key: "enter" })
 })
 
-test("closeSurface returns ok=true on a successful close", async () => {
-  const { shell, recorded } = makeFakeShell()
-  const result = await closeSurface(shell, "surface:4")
-  expect(recorded[0].command).toBe("cmux close-surface --surface surface:4")
+test("closeSurface returns ok=true on success", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  const result = await closeSurface(rpc, "surf:4")
   expect(result).toEqual({ ok: true })
+  expect(calls[0]?.method).toBe("surface.close")
+  expect(calls[0]?.params).toEqual({ surface_id: "surf:4" })
 })
 
-test("closeSurface returns stderr when cmux exits non-zero", async () => {
-  const { shell } = makeFakeShell([{ exitCode: 7, stderr: "surface not found" }])
-  const result = await closeSurface(shell, "surface:4")
-  expect(result).toEqual({ ok: false, error: "surface not found" })
+test("closeSurface surfaces the cmux error message on failure", async () => {
+  const { rpc } = makeFakeRpc([{ ok: false, error: { message: "surface not found" } }])
+  expect(await closeSurface(rpc, "surf:4")).toEqual({
+    ok: false,
+    error: "surface not found",
+  })
 })
 
-test("closeSurface returns thrown error messages", async () => {
-  const { shell } = makeFakeShell([{ throwError: new Error("boom") }])
-  const result = await closeSurface(shell, "surface:4")
-  expect(result).toEqual({ ok: false, error: "boom" })
+// ---------------------------------------------------------------------------
+// rename
+// ---------------------------------------------------------------------------
+
+test("renameTab calls tab.action with workspace + surface + title", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await renameTab(rpc, "surf:4", "✓ Subagent")
+  expect(calls[0]?.method).toBe("tab.action")
+  expect(calls[0]?.params).toEqual({
+    action: "rename",
+    title: "✓ Subagent",
+    workspace_id: "test-workspace",
+    surface_id: "surf:4",
+  })
 })
 
-test("renameTab invokes cmux rename-tab with surface and title", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await renameTab(shell, "surface:4", "✓ Subagent")
-  expect(recorded[0].command).toBe("cmux rename-tab --surface surface:4 ✓ Subagent")
+test("renameWorkspace calls workspace.rename with workspace id and title", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await renameWorkspace(rpc, "Build agent")
+  expect(calls[0]?.method).toBe("workspace.rename")
+  expect(calls[0]?.params).toEqual({
+    workspace_id: "test-workspace",
+    title: "Build agent",
+  })
 })
 
-test("renameTab swallows shell errors", async () => {
-  const { shell } = makeFakeShell([{ throwError: new Error("rename failed") }])
-  await expect(renameTab(shell, "surface:4", "x")).resolves.toBeUndefined()
+// ---------------------------------------------------------------------------
+// dismissReadNotifications
+// ---------------------------------------------------------------------------
+
+test("dismissReadNotifications uses notification.mark_read scoped to tab", async () => {
+  const { rpc, calls } = makeFakeRpc()
+  await dismissReadNotifications(rpc)
+  expect(calls[0]?.method).toBe("notification.mark_read")
+  expect(calls[0]?.params).toEqual({ tab_id: "test-tab" })
 })
 
-test("dismissReadNotifications invokes cmux dismiss-notification --all-read", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await dismissReadNotifications(shell)
-  expect(recorded[0].command).toBe("cmux dismiss-notification --all-read")
-})
+// ---------------------------------------------------------------------------
+// isSurfaceAlive
+// ---------------------------------------------------------------------------
 
-test("dismissReadNotifications swallows shell errors", async () => {
-  const { shell } = makeFakeShell([
-    { throwError: new Error("dismiss failed") },
+test("isSurfaceAlive returns true when surface.health echoes the id", async () => {
+  const { rpc } = makeFakeRpc([
+    { ok: true, result: { id: "surf:7" } },
   ])
-  await expect(dismissReadNotifications(shell)).resolves.toBeUndefined()
+  expect(await isSurfaceAlive(rpc, "surf:7")).toBe(true)
 })
 
-test("renameWorkspace passes title after -- so leading dashes are safe", async () => {
-  const { shell, recorded } = makeFakeShell()
-  await renameWorkspace(shell, "-weird title")
-  expect(recorded[0].command).toBe("cmux rename-workspace -- -weird title")
+test("isSurfaceAlive returns true when surface.health returns a matching list entry", async () => {
+  const { rpc } = makeFakeRpc([
+    { ok: true, result: { surfaces: [{ id: "x" }, { id: "surf:7" }] } },
+  ])
+  expect(await isSurfaceAlive(rpc, "surf:7")).toBe(true)
 })
 
-test("renameWorkspace swallows shell errors", async () => {
-  const { shell } = makeFakeShell([{ throwError: new Error("rename failed") }])
-  await expect(renameWorkspace(shell, "x")).resolves.toBeUndefined()
+test("isSurfaceAlive returns false when surface.health doesn't include the id", async () => {
+  const { rpc } = makeFakeRpc([
+    { ok: true, result: { surfaces: [{ id: "other" }] } },
+  ])
+  expect(await isSurfaceAlive(rpc, "surf:7")).toBe(false)
+})
+
+test("isSurfaceAlive returns false on rpc failure", async () => {
+  const { rpc } = makeFakeRpc([{ ok: false, error: { message: "x" } }])
+  expect(await isSurfaceAlive(rpc, "surf:7")).toBe(false)
+})
+
+// ---------------------------------------------------------------------------
+// listeningPort
+// ---------------------------------------------------------------------------
+
+test("listeningPort returns the first numeric port from workspace.current", async () => {
+  const { rpc } = makeFakeRpc([
+    {
+      ok: true,
+      result: { workspace: { listening_ports: [51450, 51451] } },
+    },
+  ])
+  expect(await listeningPort(rpc)).toBe(51450)
+})
+
+test("listeningPort returns null when workspace.current has no ports", async () => {
+  const { rpc } = makeFakeRpc([
+    { ok: true, result: { workspace: { listening_ports: [] } } },
+  ])
+  expect(await listeningPort(rpc)).toBeNull()
+})
+
+test("listeningPort returns null when workspace.current fails", async () => {
+  const { rpc } = makeFakeRpc([{ ok: false, error: { message: "x" } }])
+  expect(await listeningPort(rpc)).toBeNull()
+})
+
+test("listeningPort skips non-numeric port entries", async () => {
+  const { rpc } = makeFakeRpc([
+    {
+      ok: true,
+      result: { workspace: { listening_ports: ["not a port", 0, 9001] } },
+    },
+  ])
+  expect(await listeningPort(rpc)).toBe(9001)
 })

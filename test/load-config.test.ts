@@ -119,18 +119,34 @@ test("non-boolean splits is rejected with a warning", () => {
   expect(warnings.some((w) => w.includes("expected boolean, got string"))).toBe(true)
 })
 
-test("non-boolean notifications.permission is rejected with a warning", () => {
+test("non-boolean notifications.error is rejected with a warning", () => {
   writeFileSync(
     configPath,
-    JSON.stringify({ notifications: { permission: 1 } }),
+    JSON.stringify({ notifications: { error: 1 } }),
     "utf-8",
   )
   const cfg = loadConfig(configPath)
   // Default preserved.
-  expect(cfg.notifications.permission).toBe(true)
+  expect(cfg.notifications.error).toBe(true)
   expect(
-    warnings.some((w) => w.includes("config.notifications.permission ignored")),
+    warnings.some((w) => w.includes("config.notifications.error ignored")),
   ).toBe(true)
+})
+
+test("unknown notification keys are silently ignored (forward-compat with cmux-feed.js)", () => {
+  // permission/question used to be tracked here; cmux-feed.js owns those
+  // events now, so the config keys are no-ops. Make sure unrecognised keys
+  // don't cause warnings — that would create noise on config files written
+  // against the old plugin schema.
+  writeFileSync(
+    configPath,
+    JSON.stringify({ notifications: { permission: false, question: true } }),
+    "utf-8",
+  )
+  const cfg = loadConfig(configPath)
+  expect(cfg.notifications.done).toBe(true)
+  expect(cfg.notifications.error).toBe(true)
+  expect(warnings).toHaveLength(0)
 })
 
 test("non-object notifications is rejected with a warning", () => {
