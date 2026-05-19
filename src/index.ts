@@ -1,9 +1,11 @@
-import type { Hooks, Plugin, PluginInput } from "@opencode-ai/plugin"
+import { tool, type Hooks, type Plugin, type PluginInput } from "@opencode-ai/plugin"
 import type { Event } from "@opencode-ai/sdk"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import {
+  CMUX_SURFACE_ID,
+  CMUX_WORKSPACE_ID,
   closeSurface,
   createSplit,
   clearStatus,
@@ -716,6 +718,115 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
         }
         return
       }
+    },
+
+    "experimental.chat.system.transform": async (_input, output) => {
+      if (!isInCmux()) return
+      const parts: string[] = []
+      if (CMUX_WORKSPACE_ID) parts.push(`workspace:${CMUX_WORKSPACE_ID}`)
+      if (CMUX_SURFACE_ID) parts.push(`surface:${CMUX_SURFACE_ID}`)
+      const ctx = parts.length > 0 ? ` (${parts.join(", ")})` : ""
+      output.system.push(
+        `## cmux Environment\n` +
+          `Running inside cmux${ctx}. ` +
+          `Skills available: cmux (topology), cmux-workspace (layout automation), ` +
+          `cmux-settings (configuration), cmux-customization (UI extensions). ` +
+          `Load a skill before doing layout or settings work.`,
+      )
+    },
+
+    // Update the status pill before each tool call so the user sees what the
+    // agent is doing right now rather than what it just finished.
+    "tool.execute.before": async ({ tool: toolName }) => {
+      if (!isInCmux()) return
+      const toolStatus: Record<string, string> = {
+        bash: "running commands",
+        read: "reading files",
+        write: "writing files",
+        edit: "editing files",
+        glob: "searching files",
+        grep: "searching code",
+        task: "delegating to subagent",
+        webfetch: "fetching content",
+      }
+      const text = toolStatus[toolName.toLowerCase()]
+      if (!text) return
+      await setStatus(rpc, "opencode", text, { icon: "terminal", color: "#f59e0b" })
+    },
+
+    tool: {
+      cmux_notify: tool({
+        description:
+          "Send a macOS desktop notification via cmux. Use to alert the user of important events mid-task.",
+        args: {
+          title: tool.schema.string().describe("Notification title"),
+          body: tool.schema.string().optional().describe("Notification body text"),
+        },
+        async execute({ title, body }) {
+          if (!isInCmux()) return "Not running inside cmux."
+          await notify(rpc, { title, body })
+          return "Notification sent."
+        },
+      }),
+
+      cmux_set_status: tool({
+        description:
+          "Update the cmux sidebar status pill with custom text. Visible in the workspace sidebar alongside the session.",
+        args: {
+          text: tool.schema.string().describe("Status text to display"),
+        },
+        async execute({ text }) {
+          if (!isInCmux()) return "Not running inside cmux."
+          await setStatus(rpc, "opencode", text, { icon: "terminal", color: "#f59e0b" })
+          return `Status updated: ${text}`
+        },
+      }),
+
+      cmux_clear_status: tool({
+        description: "Clear the cmux sidebar status pill.",
+        args: {},
+        async execute() {
+          if (!isInCmux()) return "Not running inside cmux."
+          await clearStatus(rpc, "opencode")
+          return "Status cleared."
+        },
+      }),
+
+      cmux_log: tool({
+        description: "Append a message to the cmux activity log sidebar.",
+        args: {
+          message: tool.schema.string().describe("Message to append"),
+          level: tool.schema
+            .enum(["info", "success", "error", "warn"])
+            .optional()
+            .describe("Log level (default: info)"),
+        },
+        async execute({ message, level }) {
+          if (!isInCmux()) return "Not running inside cmux."
+          await log(rpc, message, {
+            level: level as "info" | "success" | "error" | "warn" | undefined,
+            source: "agent",
+          })
+          return "Logged."
+        },
+      }),
+
+      cmux_split: tool({
+        description:
+          "Create a new terminal split pane in the current cmux workspace. Returns the surface ID of the new pane.",
+        args: {
+          direction: tool.schema
+            .enum(["left", "right", "up", "down"])
+            .optional()
+            .describe("Split direction (default: right)"),
+        },
+        async execute({ direction }) {
+          if (!isInCmux()) return "Not running inside cmux."
+          const surface = await createSplit(rpc, (direction ?? "right") as SplitDirection)
+          if (!surface) return "Failed to create split."
+          return `Created split surface: ${surface.surface_id}`
+        },
+      }),
     },
   }
 }
