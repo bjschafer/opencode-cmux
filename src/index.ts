@@ -10,7 +10,6 @@ import {
   createSplit,
   clearStatus,
   dismissReadNotifications,
-  focusSurface,
   isInCmux,
   isSurfaceAlive,
   log,
@@ -362,6 +361,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   const rpc = deps.rpc ?? createRpcClient()
   const splitsEnabled = cfg.splits
   const notifyOn = cfg.notifications
+  const suppressAutomaticNotifications = process.env.OPENCODE_CMUX_SUBAGENT_SPLIT === "1"
   const resolveServerUrl =
     deps.serverUrlResolver ?? createDefaultServerUrlResolver(rpc)
 
@@ -625,13 +625,9 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
             activeSplits.set(info.id, surfaceId)
             agentCount++
 
-            const attachCmd = `opencode attach ${url} --session ${info.id}`
+            const attachCmd = `CMUX_OPENCODE_HOOKS_DISABLED=1 OPENCODE_CMUX_SUBAGENT_SPLIT=1 opencode attach ${url} --session ${info.id}`
             await sendToSurface(rpc, surfaceId, attachCmd)
             await sendKeyToSurface(rpc, surfaceId, "enter")
-
-            if (originalSurfaceId) {
-              await focusSurface(rpc, originalSurfaceId)
-            }
           })
         }
         return
@@ -685,7 +681,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
 
           // Primary session done. Use the last assistant text as the body
           // for the notification when we have one; falls back to title only.
-          if (notifyOn.done) {
+          if (notifyOn.done && !suppressAutomaticNotifications) {
             const body = lastAssistantText.get(sessionID)
             await notify(rpc, body ? { title: `Done: ${title}`, body } : { title: `Done: ${title}` })
           }
@@ -699,11 +695,22 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
 
       if (e.type === "session.error") {
         const sessionID = e.properties.sessionID
-        const title = sessionID
-          ? (await fetchSession(client, sessionID))?.title ?? sessionID
-          : "unknown session"
+        const session = sessionID ? await fetchSession(client, sessionID) : undefined
+        const title = sessionID ? session?.title ?? sessionID : "unknown session"
 
-        if (notifyOn.error) await notify(rpc, { title: `Error: ${title}` })
+        if (sessionID && (activeSplits.has(sessionID) || !!session?.parentID)) {
+          if (cfg.splitClose.error === "close") {
+            await removeAndClose(sessionID)
+          } else {
+            const surfaceId = activeSplits.get(sessionID)
+            if (surfaceId && surfaceId !== PENDING_SPLIT) {
+              await renameTab(rpc, surfaceId, `✗ ${title}`)
+            }
+          }
+          return
+        }
+
+        if (notifyOn.error && !suppressAutomaticNotifications) await notify(rpc, { title: `Error: ${title}` })
         await clearStatus(rpc, "opencode")
 
         if (sessionID) {

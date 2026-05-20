@@ -19,6 +19,7 @@ afterEach(() => {
   // Some tests delete CMUX_SURFACE_ID to exercise the "no anchor surface"
   // path; restore so subsequent tests start clean.
   process.env.CMUX_SURFACE_ID = "test-surface"
+  delete process.env.OPENCODE_CMUX_SUBAGENT_SPLIT
 })
 
 // ===========================================================================
@@ -357,6 +358,11 @@ test("first subagent split (n=0) goes right anchored on the original surface", a
   const split = findCall(calls, "surface.split")
   expect(split?.params.direction).toBe("right")
   expect(split?.params.surface_id).toBe("test-surface")
+  expect(split?.params.focus).toBe(false)
+  expect(findCall(calls, "surface.focus")).toBeUndefined()
+  expect(findCall(calls, "surface.send_text")?.params.text).toBe(
+    "CMUX_OPENCODE_HOOKS_DISABLED=1 OPENCODE_CMUX_SUBAGENT_SPLIT=1 opencode attach http://localhost:4096 --session sub",
+  )
 })
 
 test("split with no anchor surface omits surface_id (cmux uses focused)", async () => {
@@ -422,7 +428,6 @@ test("subagent idle closes when splitClose.success is set to close", async () =>
       // sendToSurface, sendKeyToSurface — accept defaults
       { method: "surface.send_text" },
       { method: "surface.send_key" },
-      { method: "surface.focus" }, // re-focus original
       // session.status:idle path: isSurfaceAlive returns truthy
       { method: "surface.health", ok: true, result: { id: "surf:new" } },
       // Two C-c sends + close
@@ -479,7 +484,6 @@ test("subagent idle skips C-c sequence when surface.health says surface is dead"
       SPLIT_OK,
       { method: "surface.send_text" }, // attach cmd
       { method: "surface.send_key" }, // enter
-      { method: "surface.focus" },
       // surface.health returns no match → isSurfaceAlive=false → no C-c, no close
       { method: "surface.health", ok: true, result: { surfaces: [] } },
     ],
@@ -526,6 +530,63 @@ test("session.error keeps subagent split and renames tab with ✗ when keep mode
   })
   const rename = findCall(calls, "tab.action")
   expect(rename?.params.title).toBe("✗ Subagent")
+  expect(findCall(calls, "notification.create")).toBeUndefined()
+  expect(findCall(calls, "status.clear")).toBeUndefined()
+})
+
+test("session.error closes active subagent split without notification when close mode", async () => {
+  const { hooks, calls } = build({
+    config: { splits: true, splitClose: { error: "close" } },
+    resolverReturns: "http://localhost:4096",
+    sessions: { sub: { title: "Subagent", parentID: "parent" } },
+    scripts: [
+      SPLIT_OK,
+      { method: "surface.send_text" },
+      { method: "surface.send_key" },
+      { method: "surface.health", ok: true, result: { id: "surf:new" } },
+      { method: "surface.send_key" },
+      { method: "surface.send_key" },
+      { method: "surface.close", ok: true },
+    ],
+  })
+  await hooks.event!({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "sub", parentID: "parent" } } as any,
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.error",
+      properties: { sessionID: "sub" } as any,
+    } as any,
+  })
+  expect(findCall(calls, "surface.close")).toBeDefined()
+  expect(findCall(calls, "notification.create")).toBeUndefined()
+  expect(findCall(calls, "status.clear")).toBeUndefined()
+})
+
+test("OPENCODE_CMUX_SUBAGENT_SPLIT suppresses automatic idle/error notifications", async () => {
+  process.env.OPENCODE_CMUX_SUBAGENT_SPLIT = "1"
+  const { hooks, calls } = build({
+    sessions: { s1: { title: "Attached" } },
+  })
+
+  await hooks.event!({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "s1", status: { type: "idle" } },
+    } as any,
+  })
+  await hooks.event!({
+    event: {
+      type: "session.error",
+      properties: { sessionID: "s1" } as any,
+    } as any,
+  })
+
+  expect(findCall(calls, "notification.create")).toBeUndefined()
+  expect(countCalls(calls, "status.clear")).toBe(2)
 })
 
 // ===========================================================================

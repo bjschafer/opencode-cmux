@@ -140,7 +140,7 @@ test("createSplit returns SurfaceInfo on success", async () => {
   const info = await createSplit(rpc, "right")
   expect(info).toEqual({ surface_id: "surf:5", workspace_id: "ws:1" })
   expect(calls[0]?.method).toBe("surface.split")
-  expect(calls[0]?.params.direction).toBe("right")
+  expect(calls[0]?.params).toEqual({ direction: "right", focus: false })
 })
 
 test("createSplit passes surface_id when fromSurface is provided", async () => {
@@ -148,7 +148,11 @@ test("createSplit passes surface_id when fromSurface is provided", async () => {
     { ok: true, result: { surface_id: "s:9", workspace_id: "ws:1" } },
   ])
   await createSplit(rpc, "down", "surf:anchor")
-  expect(calls[0]?.params).toEqual({ direction: "down", surface_id: "surf:anchor" })
+  expect(calls[0]?.params).toEqual({
+    direction: "down",
+    focus: false,
+    surface_id: "surf:anchor",
+  })
 })
 
 test("createSplit returns null on rpc failure", async () => {

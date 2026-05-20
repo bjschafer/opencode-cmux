@@ -147,7 +147,7 @@ export async function createSplit(
   fromSurface?: string,
 ): Promise<SurfaceInfo | null> {
   if (!isInCmux()) return null
-  const params: Record<string, unknown> = { direction }
+  const params: Record<string, unknown> = { direction, focus: false }
   if (fromSurface) params.surface_id = fromSurface
   const res = await rpc.call("surface.split", params)
   if (!res.ok || !res.result || typeof res.result !== "object") return null
