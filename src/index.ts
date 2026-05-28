@@ -21,9 +21,12 @@ import {
   setStatus,
   type SplitDirection,
   type SurfaceInfo,
-  listeningPort,
 } from "./cmux.js"
 import { createRpcClient, type RpcClient } from "./socket.js"
+import { exec } from "node:child_process"
+import { promisify } from "node:util"
+
+const execAsync = promisify(exec)
 
 // =======================================================================
 // Architecture note
@@ -212,25 +215,63 @@ export function loadConfig(configPath: string = defaultConfigPath()): PluginConf
 }
 
 // =========================================================================
-// Server-URL resolver (replaces lsof)
+// Server-URL resolver
 // =========================================================================
 
 type ServerUrlResolver = () => Promise<string | null>
+
+// Discovers the TCP port that *this* process is listening on. Injectable so
+// tests can drive resolution without spawning lsof; returns null when no port
+// is found.
+export type PortDiscoverer = () => number | null | Promise<number | null>
 
 // How long to remember a failed probe before re-checking. Positive results
 // are cached forever (the port doesn't change once bound). Negative results
 // expire so a server started after plugin init is eventually discovered.
 const SERVER_URL_NEGATIVE_TTL_MS = 30_000
 
+// Matches the "127.0.0.1:PORT (LISTEN)" tail of an lsof -iTCP line.
+export const LSOF_LISTEN_RE = /:(\d+)\s+\(LISTEN\)/
+
 /**
- * Build the default server-url resolver. Asks cmux for the workspace's
- * listening ports via the V2 socket; cmux's port scanner is the authoritative
- * source. Falls back to OPENCODE_SERVER_URL when set (forward compat with
- * anomalyco/opencode#9099) and returns null when cmux reports no ports.
+ * Find the port this opencode process is listening on via PID-scoped lsof.
+ *
+ * cmux's workspace.current.listening_ports is unusable here: it reports the
+ * *focused* workspace (not the caller's) and can list several servers, so we
+ * cannot tell which port is ours. lsof scoped to process.pid is unambiguous.
+ * The SDK serverUrl/baseUrl are also unreliable — both report :4096 regardless
+ * of the bound port because the SDK uses in-process fetch, not HTTP.
+ * See: https://github.com/anomalyco/opencode/issues/9099
+ *
+ * `-a` ANDs the -p and -iTCP filters (macOS lsof ORs them by default). Runs
+ * async with a timeout so a wedged lsof (slow filesystem, exotic OS state)
+ * cannot stall the event loop on session.created.
+ */
+async function discoverListeningPortViaLsof(): Promise<number | null> {
+  try {
+    const { stdout } = await execAsync(
+      `lsof -nP -a -p ${process.pid} -iTCP -sTCP:LISTEN`,
+      { timeout: 3000 },
+    )
+    for (const line of stdout.split("\n")) {
+      const match = line.match(LSOF_LISTEN_RE)
+      if (match) return Number(match[1])
+    }
+  } catch {}
+  return null
+}
+
+/**
+ * Build the default server-url resolver. Discovers the port this opencode
+ * process is bound to (PID-scoped lsof by default). Falls back to
+ * OPENCODE_SERVER_URL when set (forward compat with anomalyco/opencode#9099)
+ * and returns null when no port is found.
  *
  * Exported so the factory can wire it by default and tests can stub it.
  */
-export function createDefaultServerUrlResolver(rpc: RpcClient): ServerUrlResolver {
+export function createDefaultServerUrlResolver(
+  discoverPort: PortDiscoverer = discoverListeningPortViaLsof,
+): ServerUrlResolver {
   let cache: { value: string | null; probedAt: number } | undefined
   let inflight: Promise<string | null> | undefined
 
@@ -247,10 +288,11 @@ export function createDefaultServerUrlResolver(rpc: RpcClient): ServerUrlResolve
       } catch {}
     }
 
-    // 2. Ask cmux. workspace.current.listening_ports is populated by the
-    //    cmux port scanner and indexes the workspace this opencode is in.
-    const port = await listeningPort(rpc)
-    if (port) return `http://localhost:${port}`
+    // 2. Find the port this process is actually listening on.
+    const port = await discoverPort()
+    if (port && Number.isFinite(port) && port > 0) {
+      return `http://localhost:${port}`
+    }
     return null
   }
 
@@ -363,7 +405,7 @@ export function createCmuxPlugin(deps: CreateCmuxPluginDeps): Hooks {
   const notifyOn = cfg.notifications
   const suppressAutomaticNotifications = process.env.OPENCODE_CMUX_SUBAGENT_SPLIT === "1"
   const resolveServerUrl =
-    deps.serverUrlResolver ?? createDefaultServerUrlResolver(rpc)
+    deps.serverUrlResolver ?? createDefaultServerUrlResolver()
 
   // Read at factory invocation (not module load) so a host that adjusts the
   // env between import and plugin construction sees the latest value.

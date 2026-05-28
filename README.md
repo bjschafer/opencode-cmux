@@ -93,7 +93,7 @@ If the file does not exist or any key is omitted, defaults are used. Note: `noti
 
 ## Subagent splits
 
-When `splits` is enabled and a subagent spawns, the plugin opens a cmux split with a live `opencode attach` view. Requires `--port` to expose an HTTP server (we discover the bound port via cmux's `workspace.current` socket verb, so the env var isn't required):
+When `splits` is enabled and a subagent spawns, the plugin opens a cmux split with a live `opencode attach` view. Requires `--port` to expose an HTTP server (we discover the bound port via PID-scoped `lsof`, so the port value itself isn't required; set `OPENCODE_SERVER_URL` to override discovery):
 
 ```bash
 opencode --port 0  # binds to first available port

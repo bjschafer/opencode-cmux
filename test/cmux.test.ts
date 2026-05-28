@@ -24,7 +24,6 @@ const {
   renameWorkspace,
   isInCmux,
   isSurfaceAlive,
-  listeningPort,
 } = cmux
 
 // ---------------------------------------------------------------------------
@@ -274,40 +273,4 @@ test("isSurfaceAlive returns false when surface.health doesn't include the id", 
 test("isSurfaceAlive returns false on rpc failure", async () => {
   const { rpc } = makeFakeRpc([{ ok: false, error: { message: "x" } }])
   expect(await isSurfaceAlive(rpc, "surf:7")).toBe(false)
-})
-
-// ---------------------------------------------------------------------------
-// listeningPort
-// ---------------------------------------------------------------------------
-
-test("listeningPort returns the first numeric port from workspace.current", async () => {
-  const { rpc } = makeFakeRpc([
-    {
-      ok: true,
-      result: { workspace: { listening_ports: [51450, 51451] } },
-    },
-  ])
-  expect(await listeningPort(rpc)).toBe(51450)
-})
-
-test("listeningPort returns null when workspace.current has no ports", async () => {
-  const { rpc } = makeFakeRpc([
-    { ok: true, result: { workspace: { listening_ports: [] } } },
-  ])
-  expect(await listeningPort(rpc)).toBeNull()
-})
-
-test("listeningPort returns null when workspace.current fails", async () => {
-  const { rpc } = makeFakeRpc([{ ok: false, error: { message: "x" } }])
-  expect(await listeningPort(rpc)).toBeNull()
-})
-
-test("listeningPort skips non-numeric port entries", async () => {
-  const { rpc } = makeFakeRpc([
-    {
-      ok: true,
-      result: { workspace: { listening_ports: ["not a port", 0, 9001] } },
-    },
-  ])
-  expect(await listeningPort(rpc)).toBe(9001)
 })

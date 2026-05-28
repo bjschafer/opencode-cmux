@@ -243,28 +243,3 @@ export async function renameWorkspace(rpc: RpcClient, title: string): Promise<vo
     title,
   })
 }
-
-/**
- * Read the currently listening TCP ports on this workspace, as observed by
- * cmux's port scanner. Returns the first port (we assume opencode binds one)
- * or null if cmux hasn't seen any yet.
- *
- * This replaces the previous lsof probe — it's faster, doesn't require a
- * subprocess, and works regardless of which process under the surface is
- * the listener (so wrapper scripts / debuggers don't confuse it).
- */
-export async function listeningPort(rpc: RpcClient): Promise<number | null> {
-  if (!isInCmux()) return null
-  const res = await rpc.call("workspace.current", {})
-  if (!res.ok || !res.result || typeof res.result !== "object") return null
-  const r = res.result as Record<string, unknown>
-  const ws = r.workspace
-  if (!ws || typeof ws !== "object") return null
-  const ports = (ws as Record<string, unknown>).listening_ports
-  if (!Array.isArray(ports) || ports.length === 0) return null
-  // Filter to numeric entries — cmux always reports numbers but be defensive.
-  for (const p of ports) {
-    if (typeof p === "number" && Number.isFinite(p) && p > 0) return p
-  }
-  return null
-}
